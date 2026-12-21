@@ -2250,3 +2250,36 @@ mod tests {
         Ok(())
     }
 }
+
+// EXP08: used only by the exclusive, synchronous board test.
+// Keep logical weight counters intact. Observe physical allocations via domain_live_bytes.
+#[cfg(test)]
+impl Linear {
+    pub(crate) fn exp08_info(&self) -> Option<(Backend,usize,usize)> {
+        self.w4.as_ref().map(|_| (self.owner.clone(), self.key.2, self.key.1))
+    }
+
+    pub(crate) fn exp08_remove(&mut self) -> Result<()> {
+        ensure!(self.key.0 == 4 && self.w8.is_none(), "expected W4");
+        drop(self.w4.take().context("missing W4")?);
+        Ok(())
+    }
+
+    pub(crate) fn exp08_restore(&mut self, m: QuantMatrix) -> Result<()> {
+        m.validate()?;
+        ensure!(self.w4.is_none() && self.w8.is_none(), "already resident");
+        ensure!((m.bits,m.k,m.n)==(4,self.key.1,self.key.2), "wrong geometry");
+        let b = self.owner.0.lock().unwrap();
+        let cfg = rk_npu_i4_weight_config { K:m.k as i32, N:m.n as i32, k_tile:0 };
+        // Use the same constructor as Backend::load without duplicating counters.
+        let h = Handle::new(unsafe {
+            rk_npu_w4a8_weights_create(b.domain.raw, &cfg, m.codes.as_ptr(), m.scales.as_ptr())
+        }, rk_npu_w4a8_weights_free, "EXP08 W4")?;
+        let mut info = rk_npu_w4a8_weight_info::default();
+        check(unsafe { rk_npu_w4a8_weights_query(h.raw, &mut info) }, "EXP08 query")?;
+        ensure!(info.bound_relaxed==0 && info.multiplier==1.0 &&
+                info.config.k_tile as usize == self.key.3, "changed W4 layout");
+        self.w4 = Some(h);
+        Ok(())
+    }
+}
