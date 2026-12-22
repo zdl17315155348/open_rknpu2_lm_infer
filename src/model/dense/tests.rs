@@ -352,64 +352,85 @@ fn exp12_packed_down() -> Result<()> {
         file.write_all(&buf)?;
     }
     file.sync_all()?;
-    file.rewind()?;
     let total = count * BYTES;
     ensure!(file.metadata()?.len() == total as u64, "file length");
+    let export_ms = start.elapsed().as_secs_f64()*1000.0;
     eprintln!("EXP12 mode={mode} matrices={count} bytes={total} export_sync_ms={:.3}",
-              start.elapsed().as_secs_f64()*1000.0);
-    buf.fill(0);
-    let mut removed = Vec::with_capacity(count);
-    let before = memory("before")?;
-    let start = Instant::now();
-    for (i, b, _, _) in candidates.into_iter().take(count) {
-        let old = b.domain_live_bytes();
-        let slot = m.weights.layers.lock(i).down.exp12_evict()?;
-        let now = b.domain_live_bytes();
-        ensure!(old.checked_sub(now) == Some(BYTES as u64), "release mismatch {i}");
-        removed.push((i, b, slot, old, now));
+              export_ms);
+    let rounds: usize = std::env::var("EXP12_ROUNDS")
+        .unwrap_or_else(|_| "1".into()).parse()?;
+    ensure!((1..=100).contains(&rounds), "invalid EXP12_ROUNDS");
+    let mut times = Vec::with_capacity(rounds);
+    let mut free_sum = 0.0;
+    let mut restore_sum = 0.0;
+    // Same file, model, and in-memory digests across all cycles.
+    for cycle in 1..=rounds {
+        eprintln!("EXP12 cycle={cycle} rounds={rounds} pid={}", std::process::id());
+        file.rewind()?;
+        buf.fill(0);
+        let mut removed = Vec::with_capacity(count);
+        let before = memory("before")?;
+        let start = Instant::now();
+        for &(i, ref b, _, _) in candidates.iter().take(count) {
+            let old = b.domain_live_bytes();
+            let slot = m.weights.layers.lock(i).down.exp12_evict()?;
+            let now = b.domain_live_bytes();
+            ensure!(old.checked_sub(now) == Some(BYTES as u64), "release mismatch {i}");
+            removed.push((i, b, slot, old, now));
+        }
+        let free_ms = start.elapsed().as_secs_f64()*1000.0;
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        if mode == "cold" {
+            let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            ensure!(rc == 0, "fadvise failed {rc}");
+        }
+        // Mapping alone does not touch the file. Count pages before reading.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        ensure!(page > 0, "page size");
+        let mut pages = vec![0u8; total.div_ceil(page as usize)];
+        let map = unsafe { memmap2::Mmap::map(&file)? };
+        let rc = unsafe { libc::mincore(map.as_ptr() as *mut libc::c_void, total, pages.as_mut_ptr()) };
+        ensure!(rc == 0, "mincore failed: {}", std::io::Error::last_os_error());
+        drop(map);
+        let resident = pages.iter().filter(|&&v| v & 1 != 0).count();
+        let pct = 100.0 * resident as f64 / pages.len() as f64;
+        let idle = memory("idle")?;
+        eprintln!("EXP12 cached_pct={pct:.3} released_MiB={:.3} free_ms={free_ms:.3} unevictable_drop_MiB={:.3} available_gain_MiB={:.3}",
+            total as f64/MIB as f64, (before.0-idle.0) as f64/1024.0, (idle.1-before.1) as f64/1024.0);
+        let (mut read_ms, mut verify_ms, mut attach_ms) = (0.0, 0.0, 0.0);
+        let start = Instant::now();
+        for (i, b, slot, old, now) in removed.into_iter().rev() {
+            ensure!(b.domain_live_bytes() == now, "counter drift before {i}");
+            let t = Instant::now();
+            file.read_exact(&mut buf)?;
+            read_ms += t.elapsed().as_secs_f64()*1000.0;
+            let t = Instant::now();
+            ensure!(Sha256::digest(&buf) == hashes[&i], "bad snapshot layer {i}");
+            verify_ms += t.elapsed().as_secs_f64()*1000.0;
+            let t = Instant::now();
+            m.weights.layers.lock(i).down.exp12_attach(slot, &buf)?;
+            attach_ms += t.elapsed().as_secs_f64()*1000.0;
+            ensure!(b.domain_live_bytes() == old, "counter drift after {i}");
+        }
+        let restore_ms = start.elapsed().as_secs_f64()*1000.0;
+        eprintln!("EXP12 restore_total_ms={restore_ms:.3} read_ms={read_ms:.3} verify_ms={verify_ms:.3} attach_ms={attach_ms:.3}");
+        memory("restored")?;
+        let actual = probe(&mut m)?;
+        ensure!(actual.len() == 5 && reference.len() == 5, "missing rows");
+        for (x,y) in reference.iter().zip(&actual) { equal(x,y,"EXP12 restored")?; }
+        eprintln!("EXP12 logits PASS (5 rows, bit-exact)");
+        ensure!(if mode == "cold" { pct <= 1.0 } else { pct >= 99.0 }, "cache state outside pilot threshold");
+        times.push(restore_ms);
+        free_sum += free_ms;
+        restore_sum += restore_ms;
+        eprintln!("EXP12 cycle_pass={cycle} restore_ms={restore_ms:.3} free_ms={free_ms:.3} cached_pct={pct:.3}");
     }
-    let free_ms = start.elapsed().as_secs_f64()*1000.0;
-    std::thread::sleep(std::time::Duration::from_secs(10));
-    if mode == "cold" {
-        let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-        ensure!(rc == 0, "fadvise failed {rc}");
-    }
-    // Mapping alone does not touch the file. Count pages before reading.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    ensure!(page > 0, "page size");
-    let mut pages = vec![0u8; total.div_ceil(page as usize)];
-    let map = unsafe { memmap2::Mmap::map(&file)? };
-    let rc = unsafe { libc::mincore(map.as_ptr() as *mut libc::c_void, total, pages.as_mut_ptr()) };
-    ensure!(rc == 0, "mincore failed: {}", std::io::Error::last_os_error());
-    drop(map);
-    let resident = pages.iter().filter(|&&v| v & 1 != 0).count();
-    let pct = 100.0 * resident as f64 / pages.len() as f64;
-    let idle = memory("idle")?;
-    eprintln!("EXP12 cached_pct={pct:.3} released_MiB={:.3} free_ms={free_ms:.3} unevictable_drop_MiB={:.3} available_gain_MiB={:.3}",
-        total as f64/MIB as f64, (before.0-idle.0) as f64/1024.0, (idle.1-before.1) as f64/1024.0);
-    let (mut read_ms, mut verify_ms, mut attach_ms) = (0.0, 0.0, 0.0);
-    let start = Instant::now();
-    for (i, b, slot, old, now) in removed.into_iter().rev() {
-        ensure!(b.domain_live_bytes() == now, "counter drift before {i}");
-        let t = Instant::now();
-        file.read_exact(&mut buf)?;
-        read_ms += t.elapsed().as_secs_f64()*1000.0;
-        let t = Instant::now();
-        ensure!(Sha256::digest(&buf) == hashes[&i], "bad snapshot layer {i}");
-        verify_ms += t.elapsed().as_secs_f64()*1000.0;
-        let t = Instant::now();
-        m.weights.layers.lock(i).down.exp12_attach(slot, &buf)?;
-        attach_ms += t.elapsed().as_secs_f64()*1000.0;
-        ensure!(b.domain_live_bytes() == old, "counter drift after {i}");
-    }
-    let restore_ms = start.elapsed().as_secs_f64()*1000.0;
-    eprintln!("EXP12 restore_total_ms={restore_ms:.3} read_ms={read_ms:.3} verify_ms={verify_ms:.3} attach_ms={attach_ms:.3}");
-    memory("restored")?;
-    let actual = probe(&mut m)?;
-    ensure!(actual.len() == 5 && reference.len() == 5, "missing rows");
-    for (x,y) in reference.iter().zip(&actual) { equal(x,y,"EXP12 restored")?; }
-    eprintln!("EXP12 logits PASS (5 rows, bit-exact)");
-    ensure!(if mode == "cold" { pct <= 1.0 } else { pct >= 99.0 }, "cache state outside pilot threshold");
+    times.sort_by(f64::total_cmp);
+    let median = (times[(rounds-1)/2] + times[rounds/2]) / 2.0;
+    let n = rounds as f64;
+    // Excludes intentional sleeps, cache preparation and verification probes.
+    eprintln!("EXP12 summary rounds={rounds} exports=1 median_restore_ms={median:.3} mean_restore_ms={:.3} mean_free_ms={:.3} amortized_export_free_restore_ms={:.3}",
+        restore_sum/n, free_sum/n, (export_ms + free_sum + restore_sum)/n);
     eprintln!("EXP12 PASS mode={mode} target_MiB={target}");
     Ok(())
 }
