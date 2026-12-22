@@ -282,3 +282,134 @@ fn exp09_batch_down() -> Result<()> {
     eprintln!("EXP09 PASS target_MiB={target}");
     Ok(())
 }
+
+#[test]
+#[ignore = "EXP12 requires exclusive RK3588 and mixed Qwen3-4B"]
+fn exp12_packed_down() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, Write};
+    use std::os::fd::AsRawFd;
+    const MIB: u64 = 1024 * 1024;
+    fn probe(m: &mut Dense) -> Result<Vec<Vec<f32>>> {
+        m.reset()?;
+        m.prepare(16)?;
+        let input: Vec<u32> = (1000..1016).collect();
+        let mut rows = vec![m.forward(&input)?.to_vec()];
+        for id in [700, 701, 702, 703] {
+            rows.push(m.forward(&[id])?.to_vec());
+        }
+        Ok(rows)
+    }
+    fn memory(tag: &str) -> Result<(i64, i64)> {
+        let mem = std::fs::read_to_string("/proc/meminfo")?;
+        let field = |key: &str| -> Result<i64> {
+            Ok(mem.lines().find_map(|s| s.strip_prefix(key))
+                .and_then(|s| s.split_whitespace().next())
+                .with_context(|| format!("missing {key}"))?.parse()?)
+        };
+        let u = field("Unevictable:")?;
+        let a = field("MemAvailable:")?;
+        eprintln!("EXP12 {tag} unevictable_KiB={u} available_KiB={a} shmem_KiB={}", field("Shmem:")?);
+        Ok((u, a))
+    }
+
+    let target: u64 = std::env::var("EXP12_MIB").unwrap_or_else(|_| "64".into()).parse()?;
+    ensure!(matches!(target, 64 | 128 | 256 | 384), "invalid EXP12_MIB");
+    let _lock = BoardLock::acquire()?;
+    let cli = crate::cli::Cli::try_parse_from([
+        "infer", "--ctx-size", "1024", "--npu-mask", "7", "run",
+    ])?;
+    let mut options = cli.model.options()?;
+    crate::npu::configure_cpu(&mut options)?;
+    let mut m = Dense::load(options)?;
+    let reference = probe(&mut m)?;
+    let control = probe(&mut m)?;
+    for (x, y) in reference.iter().zip(&control) {
+        equal(x, y, "EXP12 unmodified control")?;
+    }
+    drop(control);
+
+    // Drop all layer guards before locking a layer for removal.
+    let candidates: Vec<_> = m.weights.layers.iter().enumerate()
+        .filter_map(|(i, l)| l.down.exp08_info().map(|(b, n, k)| (i, b, n, k)))
+        .collect();
+    eprintln!("EXP12 control PASS target_MiB={target} candidates={}", candidates.len());
+    ensure!(!candidates.is_empty(), "no W4 down projections");
+    let mode = std::env::var("EXP12_MODE")?;
+    ensure!(matches!(mode.as_str(), "hot" | "cold"), "expected hot or cold");
+    const BYTES: usize = 9728 * 2560 / 2;
+    let count = (target * MIB).div_ceil(BYTES as u64) as usize;
+    ensure!(candidates.len() >= count, "insufficient W4 layers");
+    let mut file = tempfile::tempfile_in(std::env::var("EXP12_CACHE")?)?;
+    let mut buf = vec![0u8; BYTES];
+    let mut hashes = std::collections::BTreeMap::new();
+    // Write in restore order, outside the timed release path.
+    let start = Instant::now();
+    for (i, _, n, k) in candidates.iter().take(count).rev() {
+        ensure!((*n, *k) == (2560, 9728), "unexpected shape");
+        m.weights.layers.lock(*i).down.exp12_copy(&mut buf)?;
+        hashes.insert(*i, Sha256::digest(&buf));
+        file.write_all(&buf)?;
+    }
+    file.sync_all()?;
+    file.rewind()?;
+    let total = count * BYTES;
+    ensure!(file.metadata()?.len() == total as u64, "file length");
+    eprintln!("EXP12 mode={mode} matrices={count} bytes={total} export_sync_ms={:.3}",
+              start.elapsed().as_secs_f64()*1000.0);
+    buf.fill(0);
+    let mut removed = Vec::with_capacity(count);
+    let before = memory("before")?;
+    let start = Instant::now();
+    for (i, b, _, _) in candidates.into_iter().take(count) {
+        let old = b.domain_live_bytes();
+        let slot = m.weights.layers.lock(i).down.exp12_evict()?;
+        let now = b.domain_live_bytes();
+        ensure!(old.checked_sub(now) == Some(BYTES as u64), "release mismatch {i}");
+        removed.push((i, b, slot, old, now));
+    }
+    let free_ms = start.elapsed().as_secs_f64()*1000.0;
+    std::thread::sleep(std::time::Duration::from_secs(10));
+    if mode == "cold" {
+        let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        ensure!(rc == 0, "fadvise failed {rc}");
+    }
+    // Mapping alone does not touch the file. Count pages before reading.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    ensure!(page > 0, "page size");
+    let mut pages = vec![0u8; total.div_ceil(page as usize)];
+    let map = unsafe { memmap2::Mmap::map(&file)? };
+    let rc = unsafe { libc::mincore(map.as_ptr() as *mut libc::c_void, total, pages.as_mut_ptr()) };
+    ensure!(rc == 0, "mincore failed: {}", std::io::Error::last_os_error());
+    drop(map);
+    let resident = pages.iter().filter(|&&v| v & 1 != 0).count();
+    let pct = 100.0 * resident as f64 / pages.len() as f64;
+    let idle = memory("idle")?;
+    eprintln!("EXP12 cached_pct={pct:.3} released_MiB={:.3} free_ms={free_ms:.3} unevictable_drop_MiB={:.3} available_gain_MiB={:.3}",
+        total as f64/MIB as f64, (before.0-idle.0) as f64/1024.0, (idle.1-before.1) as f64/1024.0);
+    let (mut read_ms, mut verify_ms, mut attach_ms) = (0.0, 0.0, 0.0);
+    let start = Instant::now();
+    for (i, b, slot, old, now) in removed.into_iter().rev() {
+        ensure!(b.domain_live_bytes() == now, "counter drift before {i}");
+        let t = Instant::now();
+        file.read_exact(&mut buf)?;
+        read_ms += t.elapsed().as_secs_f64()*1000.0;
+        let t = Instant::now();
+        ensure!(Sha256::digest(&buf) == hashes[&i], "bad snapshot layer {i}");
+        verify_ms += t.elapsed().as_secs_f64()*1000.0;
+        let t = Instant::now();
+        m.weights.layers.lock(i).down.exp12_attach(slot, &buf)?;
+        attach_ms += t.elapsed().as_secs_f64()*1000.0;
+        ensure!(b.domain_live_bytes() == old, "counter drift after {i}");
+    }
+    let restore_ms = start.elapsed().as_secs_f64()*1000.0;
+    eprintln!("EXP12 restore_total_ms={restore_ms:.3} read_ms={read_ms:.3} verify_ms={verify_ms:.3} attach_ms={attach_ms:.3}");
+    memory("restored")?;
+    let actual = probe(&mut m)?;
+    ensure!(actual.len() == 5 && reference.len() == 5, "missing rows");
+    for (x,y) in reference.iter().zip(&actual) { equal(x,y,"EXP12 restored")?; }
+    eprintln!("EXP12 logits PASS (5 rows, bit-exact)");
+    ensure!(if mode == "cold" { pct <= 1.0 } else { pct >= 99.0 }, "cache state outside pilot threshold");
+    eprintln!("EXP12 PASS mode={mode} target_MiB={target}");
+    Ok(())
+}

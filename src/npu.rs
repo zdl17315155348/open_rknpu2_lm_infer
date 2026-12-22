@@ -2283,3 +2283,48 @@ impl Linear {
         Ok(())
     }
 }
+
+#[cfg(test)]
+unsafe extern "C" {
+    fn exp12_snapshot(w: *mut rk_npu_w4a8_weights, dst: *mut u8, size: u64) -> i32;
+    fn exp12_detach(w: *mut rk_npu_w4a8_weights) -> i32;
+    fn exp12_reload(w: *mut rk_npu_w4a8_weights, domain: *mut rk_npu_iommu_domain,
+                    src: *const u8, size: u64) -> i32;
+}
+
+// The detached handle is inaccessible to forward(). Errors abort the board test.
+#[cfg(test)]
+pub(crate) struct Exp12Slot {
+    handle: Handle<rk_npu_w4a8_weights>,
+    owner: Backend,
+    key: Key,
+    location: usize,
+}
+
+#[cfg(test)]
+impl Linear {
+    pub(crate) fn exp12_copy(&mut self, buf: &mut [u8]) -> Result<()> {
+        let _guard = self.owner.0.lock().unwrap();
+        let w = self.w4.as_ref().context("missing W4")?;
+        check(unsafe { exp12_snapshot(w.raw, buf.as_mut_ptr(), buf.len() as u64) }, "snapshot")
+    }
+
+    pub(crate) fn exp12_evict(&mut self) -> Result<Exp12Slot> {
+        let location = self as *const Self as usize;
+        let _guard = self.owner.0.lock().unwrap();
+        let handle = self.w4.take().context("missing W4")?;
+        check(unsafe { exp12_detach(handle.raw) }, "detach")?;
+        Ok(Exp12Slot { handle, owner: self.owner.clone(), key: self.key, location })
+    }
+
+    pub(crate) fn exp12_attach(&mut self, slot: Exp12Slot, data: &[u8]) -> Result<()> {
+        ensure!(self.w4.is_none() && self.w8.is_none() && self.key == slot.key &&
+                slot.location == self as *const Self as usize &&
+                std::sync::Arc::ptr_eq(&self.owner.0, &slot.owner.0), "wrong destination");
+        let b = self.owner.0.lock().unwrap();
+        check(unsafe { exp12_reload(slot.handle.raw, b.domain.raw, data.as_ptr(),
+                                    data.len() as u64) }, "reload")?;
+        self.w4 = Some(slot.handle);
+        Ok(())
+    }
+}
