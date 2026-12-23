@@ -81,6 +81,7 @@ impl BatchBackend for Dense {
 
 impl Dense {
     fn step(&mut self, layout: &StepLayout<'_, '_>) -> Result<()> {
+        self.restore_down_weights()?;
         let weights = &self.weights;
         let work = &mut self.work;
         let b = &mut work.batches[0];

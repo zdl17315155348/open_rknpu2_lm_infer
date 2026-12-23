@@ -131,6 +131,7 @@ regex = "1"
 roxmltree = "0.20"
 base64 = "0.22"
 sha2 = "0.10"
+tempfile = "3"
 image = { version = "=0.25.8", default-features = false, features = ["jpeg", "png"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -142,7 +143,6 @@ cmake = "0.1"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
-tempfile = "3"
 
 [profile.release]
 lto = "thin"

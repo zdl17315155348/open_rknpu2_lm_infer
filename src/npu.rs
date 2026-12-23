@@ -414,6 +414,9 @@ pub struct Backend(Arc<Mutex<BackendInner>>);
 pub struct Linear {
     // Preserve weight metadata while the NPU payload is released.
     detached_w4: Option<Handle<rk_npu_w4a8_weights>>,
+
+    // Packed W4 payload size reported by the host runtime.
+    packed_bytes: u64,
     w4: Option<Handle<rk_npu_w4a8_weights>>,
     w8: Option<Handle<rk_npu_f32i8f32_weights>>,
     key: Key,
@@ -602,6 +605,7 @@ impl Backend {
     pub fn load(&self, mut matrix: QuantMatrix, reload: Option<Reload>) -> Result<Linear> {
         matrix.validate()?;
         let mut b = self.0.lock().unwrap();
+        let mut packed_bytes = 0;
         let mut w4 = None;
         let mut w8 = None;
         let mut profile = None;
@@ -640,6 +644,7 @@ impl Backend {
                 unsafe { rk_npu_i4_weights_memory_query(&info.config, &mut bytes) },
                 "W4 weight memory",
             )?;
+            packed_bytes = bytes;
             b.weight_bytes += bytes + matrix.n as u64 * 8;
             b.loaded_w4 += 1;
             profile = Some(Arc::new(Handle::new(
@@ -714,6 +719,7 @@ impl Backend {
         });
         Ok(Linear {
             detached_w4: None,
+            packed_bytes,
             w4,
             w8,
             key,
@@ -2288,6 +2294,15 @@ impl Linear {
 }
 
 impl Linear {
+    /// Bytes occupied by the currently resident W4 payload.
+    pub(crate) fn resident_w4_bytes(&self) -> u64 {
+        if self.w4.is_some() {
+            self.packed_bytes
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn copy_packed_weights(&mut self, buf: &mut [u8]) -> Result<()> {
         let _guard = self.owner.0.lock().unwrap();
         let w = self.w4.as_ref().context("missing W4")?;

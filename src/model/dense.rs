@@ -100,6 +100,7 @@ impl DenseSeqState {
 }
 
 pub struct Dense {
+    packed_cache: Option<PackedCache>,
     options: ModelOptions,
     info: ModelInfo,
     loader: Arc<QuantLoader>,
@@ -436,6 +437,7 @@ impl Dense {
             .collect();
         let workspaces = super::workspace::Workspaces::for_generation(!options.tune_search)?;
         let mut model = Self {
+            packed_cache: None,
             options,
             info,
             loader,
@@ -649,6 +651,7 @@ impl Dense {
         Ok(last_rows)
     }
     fn forward_impl(&mut self, tokens: &[u32], cancelled: Option<&AtomicBool>) -> Result<&[f32]> {
+        self.restore_down_weights()?;
         self.work.workspaces.begin_input(
             self.sequences.single().position,
             tokens.len(),
@@ -689,6 +692,7 @@ impl Dense {
         prompt_tokens: usize,
         id: Option<super::prefill::PlanId>,
     ) -> Result<()> {
+        self.restore_down_weights()?;
         ensure!(
             prompt_tokens > 0 && prompt_tokens <= self.options.context,
             "prompt exceeds context capacity"
@@ -739,6 +743,7 @@ impl Dense {
         cancelled: &AtomicBool,
         progress: Option<&mut dyn FnMut(crate::progress::ModelProgress)>,
     ) -> Result<()> {
+        self.restore_down_weights()?;
         ensure!(
             prepared.input.images.is_empty(),
             "this model does not support images"
@@ -761,7 +766,251 @@ impl Dense {
     }
 }
 
+
+/// Location and integrity information for one packed W4 payload.
+struct PackedEntry {
+    layer: usize,
+    offset: u64,
+    bytes: u64,
+    digest: [u8; 32],
+}
+
+/// Immutable weight snapshots owned by the model.
+struct PackedCache {
+    file: std::fs::File,
+    entries: Vec<PackedEntry>,
+    detached: usize,
+    failed: bool,
+}
+
+impl PackedCache {
+    fn read_entry(
+        &self,
+        index: usize,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::FileExt;
+
+        let entry = self.entries
+            .get(index)
+            .context("invalid weight snapshot index")?;
+
+        let size = usize::try_from(entry.bytes)?;
+
+        buf.try_reserve(size.saturating_sub(buf.len()))?;
+        buf.resize(size, 0);
+
+        self.file.read_exact_at(buf, entry.offset)?;
+
+        let digest: [u8; 32] =
+            Sha256::digest(&*buf).into();
+
+        ensure!(
+            digest == entry.digest,
+            "corrupt W4 snapshot for layer {}",
+            entry.layer
+        );
+
+        Ok(())
+    }
+}
+
+impl Dense {
+    /// Create one reusable snapshot before memory reclamation.
+    fn snapshot_down_weights(
+        &mut self,
+        dir: &std::path::Path,
+    ) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+
+        ensure!(
+            self.packed_cache.is_none(),
+            "W4 snapshot already initialized"
+        );
+
+        let mut file = tempfile::tempfile_in(dir)?;
+
+        let mut entries = Vec::new();
+        let mut buf = Vec::new();
+        let mut offset = 0u64;
+
+        // Reverse storage order enables sequential restoration.
+        for layer in (0..self.weights.layers.len()).rev() {
+            let bytes = self.weights.layers
+                .lock(layer)
+                .down
+                .resident_w4_bytes();
+
+            if bytes == 0 {
+                continue;
+            }
+
+            let size = usize::try_from(bytes)?;
+
+            buf.try_reserve(size.saturating_sub(buf.len()))?;
+            buf.resize(size, 0u8);
+
+            self.weights.layers
+                .lock(layer)
+                .down
+                .copy_packed_weights(&mut buf)?;
+
+            let digest = Sha256::digest(&buf).into();
+
+            file.write_all(&buf)?;
+
+            entries.push(PackedEntry {
+                layer,
+                offset,
+                bytes,
+                digest,
+            });
+
+            offset = offset.checked_add(bytes)
+                .context("snapshot offset overflow")?;
+        }
+
+        ensure!(
+            !entries.is_empty(),
+            "no reclaimable W4 down projections"
+        );
+
+        file.sync_all()?;
+
+        ensure!(
+            file.metadata()?.len() == offset,
+            "snapshot length mismatch"
+        );
+
+        entries.reverse();
+
+        self.packed_cache = Some(PackedCache {
+            file,
+            entries,
+            detached: 0,
+            failed: false,
+        });
+
+        Ok(())
+    }
+}
+
+
+impl Dense {
+    /// Release resident matrices in layer order.
+    fn evict_down_weights(
+        &mut self,
+        target_bytes: u64,
+    ) -> Result<u64> {
+        let cache = self.packed_cache
+            .as_mut()
+            .context("call prepare_reclaim first")?;
+
+        ensure!(
+            !cache.failed,
+            "previous weight detach failed, reload model"
+        );
+
+        let mut released = 0u64;
+
+        while released < target_bytes
+            && cache.detached < cache.entries.len()
+        {
+            let entry = &cache.entries[cache.detached];
+
+            let mut layer =
+                self.weights.layers.lock(entry.layer);
+
+            if let Err(error) =
+                layer.down.evict_packed_weights()
+            {
+                cache.failed = true;
+
+                return Err(error.context(format!(
+                    "failed to detach layer {}, reload model",
+                    entry.layer
+                )));
+            }
+
+            cache.detached += 1;
+            released += entry.bytes;
+        }
+
+        Ok(released)
+    }
+
+    /// Restore detached matrices in reverse eviction order.
+    fn restore_down_weights(&mut self) -> Result<u64> {
+        let Some(cache) = &mut self.packed_cache else {
+            return Ok(0);
+        };
+
+        ensure!(
+            !cache.failed,
+            "previous weight detach failed, reload model"
+        );
+
+        let mut restored = 0u64;
+        let mut buf = Vec::new();
+
+        while cache.detached > 0 {
+            let index = cache.detached - 1;
+            let entry = &cache.entries[index];
+
+            // Read and verify before allocating NPU memory.
+            cache.read_entry(index, &mut buf)?;
+
+            self.weights.layers
+                .lock(entry.layer)
+                .down
+                .restore_packed_weights(&buf)
+                .with_context(|| {
+                    format!("failed to restore layer {}", entry.layer)
+                })?;
+
+            // Commit only after successful restoration.
+            cache.detached = index;
+            restored += entry.bytes;
+        }
+
+        Ok(restored)
+    }
+}
+
 impl LanguageModel for Dense {
+
+    fn prepare_reclaim(
+        &mut self,
+        dir: &std::path::Path,
+    ) -> Result<()> {
+        self.snapshot_down_weights(dir)
+    }
+
+    fn reclaimable_bytes(&self) -> u64 {
+        match &self.packed_cache {
+            Some(cache) if !cache.failed => {
+                cache.entries[cache.detached..]
+                    .iter()
+                    .map(|entry| entry.bytes)
+                    .sum()
+            }
+            _ => 0,
+        }
+    }
+
+    fn reclaim_memory(
+        &mut self,
+        target_bytes: u64,
+    ) -> Result<u64> {
+        self.evict_down_weights(target_bytes)
+    }
+
+    fn restore_memory(&mut self) -> Result<u64> {
+        self.restore_down_weights()
+    }
+
     fn info(&self) -> &ModelInfo {
         &self.info
     }
@@ -827,6 +1076,7 @@ impl LanguageModel for Dense {
         })
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
+        self.restore_down_weights()?;
         self.work.workspaces.begin_input(
             self.sequences.single().position,
             tokens.len(),
@@ -866,6 +1116,7 @@ impl LanguageModel for Dense {
         self.sequences.single().position
     }
     fn token_nll(&mut self, tokens: &[u32], targets: &[u32]) -> Result<Vec<f64>> {
+        self.restore_down_weights()?;
         use rayon::prelude::*;
         ensure!(
             !tokens.is_empty()

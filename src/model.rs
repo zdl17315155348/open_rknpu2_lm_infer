@@ -164,6 +164,35 @@ pub struct ModelInfo {
 /// An instance owns one reusable KV cache and is used by a single worker.
 /// New architectures register through `load` and implement this contract.
 pub trait LanguageModel {
+
+    /// Prepare immutable weight snapshots while the model is idle.
+    fn prepare_reclaim(
+        &mut self,
+        _dir: &std::path::Path,
+    ) -> Result<()> {
+        anyhow::bail!("model does not support memory reclamation")
+    }
+
+    /// Remaining reclaimable weight payload in bytes.
+    fn reclaimable_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Release whole weight matrices up to the available capacity.
+    /// Returns the actual number of payload bytes released.
+    fn reclaim_memory(
+        &mut self,
+        _target_bytes: u64,
+    ) -> Result<u64> {
+        Ok(0)
+    }
+
+    /// Restore previously released weights.
+    /// Returns the number of payload bytes restored.
+    fn restore_memory(&mut self) -> Result<u64> {
+        Ok(0)
+    }
+
     fn info(&self) -> &ModelInfo;
     fn uses_user_boundaries(&self) -> bool {
         false

@@ -687,3 +687,271 @@ buf.close()
     eprintln!("EXP13 PASS");
     Ok(())
 }
+
+#[test]
+fn w4_snapshot_rejects_corruption_and_short_read() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::FileExt;
+
+    let file = tempfile::tempfile()?;
+    let original = b"packed";
+    let offset = 7;
+
+    file.write_all_at(original, offset)?;
+
+    let entry = PackedEntry {
+        layer: 0,
+        offset,
+        bytes: original.len() as u64,
+        digest: Sha256::digest(original).into(),
+    };
+
+    let cache = PackedCache {
+        file,
+        entries: vec![entry],
+        detached: 1,
+        failed: false,
+    };
+
+    let mut buf = Vec::new();
+
+    cache.read_entry(0, &mut buf)?;
+    assert_eq!(buf.as_slice(), original);
+
+    // Corrupted payload must be rejected.
+    cache.file.write_all_at(b"x", offset)?;
+    assert!(cache.read_entry(0, &mut buf).is_err());
+
+    // Truncated snapshot must be rejected.
+    cache.file.set_len(offset)?;
+    assert!(cache.read_entry(0, &mut buf).is_err());
+
+    // A repaired snapshot must remain usable.
+    cache.file.write_all_at(original, offset)?;
+    cache.read_entry(0, &mut buf)?;
+
+    assert_eq!(buf.as_slice(), original);
+
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires exclusive RK3588 and mixed Qwen3-4B"]
+fn w4_reclaim_live_decode() -> Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    let _lock = BoardLock::acquire()?;
+
+    let cli = crate::cli::Cli::try_parse_from([
+        "infer",
+        "--ctx-size", "1024",
+        "--npu-mask", "7",
+        "run",
+    ])?;
+
+    let mut options = cli.model.options()?;
+    crate::npu::configure_cpu(&mut options)?;
+
+    let mut m = Dense::load(options)?;
+
+    let dir = std::path::PathBuf::from(
+        std::env::var("RKNPU_RECLAIM_DIR")?
+    );
+
+    const MIB: f64 = 1048576.0;
+
+    // Prepare reusable snapshots.
+    let start = Instant::now();
+
+    m.prepare_reclaim(&dir)?;
+
+    let total = m.reclaimable_bytes();
+
+    ensure!(total > 0, "no reclaimable weights");
+    ensure!(m.reclaim_memory(0)? == 0, "zero request");
+
+    eprintln!(
+        "W4 snapshot PASS capacity_MiB={:.3} prepare_ms={:.3}",
+        total as f64 / MIB,
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // Reference execution without reclamation.
+    let prompt: Vec<u32> = (1000..1016).collect();
+
+    m.prepare(prompt.len())?;
+
+    let reference = m.forward(&prompt)?.to_vec();
+    let next = m.forward(&[700])?.to_vec();
+    let last = m.forward(&[701])?.to_vec();
+
+    eprintln!("W4 reference PASS");
+
+    // Start the experimental execution.
+    m.reset()?;
+    m.prepare(prompt.len())?;
+
+    equal(
+        &reference,
+        m.forward(&prompt)?,
+        "prefill"
+    )?;
+
+    let position = m.position();
+
+    ensure!(
+        position == prompt.len(),
+        "unexpected prefill position"
+    );
+
+    eprintln!("W4 prefill PASS position={position}");
+
+    // Reclaim one complete matrix.
+    let first = m.reclaim_memory(1)?;
+
+    ensure!(
+        first > 0 && first < total,
+        "invalid partial release"
+    );
+
+    ensure!(
+        m.reclaimable_bytes() == total - first,
+        "incorrect remaining capacity"
+    );
+
+    ensure!(
+        m.position() == position,
+        "position changed during reclamation"
+    );
+
+    eprintln!(
+        "W4 partial reclaim PASS released_MiB={:.3}",
+        first as f64 / MIB
+    );
+
+    // Corrupt one byte in the temporary snapshot.
+    let cache = m.packed_cache.as_ref().unwrap();
+    let offset = cache.entries[0].offset;
+
+    let mut original = [0u8];
+
+    cache.file.read_exact_at(&mut original, offset)?;
+
+    cache.file.write_all_at(
+        &[original[0] ^ 1],
+        offset
+    )?;
+
+    let error = m.forward(&[700])
+        .expect_err("corrupted snapshot was accepted");
+
+    ensure!(
+        format!("{error:#}").contains("corrupt W4 snapshot"),
+        "unexpected restore error: {error:#}"
+    );
+
+    ensure!(
+        m.position() == position,
+        "failed restore changed position"
+    );
+
+    ensure!(
+        m.reclaimable_bytes() == total - first,
+        "failed restore changed capacity"
+    );
+
+    eprintln!("W4 corruption rejection PASS");
+
+    // Repair the snapshot and retry with the original KV cache.
+    m.packed_cache
+        .as_ref()
+        .unwrap()
+        .file
+        .write_all_at(&original, offset)?;
+
+    let start = Instant::now();
+
+    equal(
+        &next,
+        m.forward(&[700])?,
+        "automatic restore with live KV"
+    )?;
+
+    ensure!(
+        m.position() == position + 1,
+        "incorrect decode position"
+    );
+
+    ensure!(
+        m.reclaimable_bytes() == total,
+        "incomplete automatic restore"
+    );
+
+    eprintln!(
+        "W4 automatic restore PASS position={} resume_to_logits_ms={:.3}",
+        m.position(),
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // Reclaim all remaining eligible matrices.
+    let start = Instant::now();
+
+    let released = m.reclaim_memory(u64::MAX)?;
+
+    ensure!(released == total, "incomplete release");
+    ensure!(m.reclaimable_bytes() == 0, "capacity not empty");
+    ensure!(m.reclaim_memory(1)? == 0, "double release");
+
+    ensure!(
+        m.position() == position + 1,
+        "full release changed position"
+    );
+
+    eprintln!(
+        "W4 full reclaim PASS released_MiB={:.3} free_ms={:.3}",
+        released as f64 / MIB,
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // Explicit restoration must be idempotent.
+    let start = Instant::now();
+
+    ensure!(
+        m.restore_memory()? == total,
+        "incomplete explicit restore"
+    );
+
+    ensure!(
+        m.restore_memory()? == 0,
+        "double restoration"
+    );
+
+    ensure!(
+        m.reclaimable_bytes() == total,
+        "incorrect restored capacity"
+    );
+
+    eprintln!(
+        "W4 explicit restore PASS restore_ms={:.3}",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // Continue decoding without resetting the model.
+    equal(
+        &last,
+        m.forward(&[701])?,
+        "decode after full restoration"
+    )?;
+
+    ensure!(
+        m.position() == position + 2,
+        "incorrect final position"
+    );
+
+    eprintln!(
+        "W4 live decode PASS position={} logits=bit-exact",
+        m.position()
+    );
+
+    Ok(())
+}
