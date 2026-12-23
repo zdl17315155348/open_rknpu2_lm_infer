@@ -442,6 +442,17 @@ fn w4_reclaim_packed_cache() -> Result<()> {
 #[test]
 #[ignore = "Requires exclusive RK3588 and mixed Qwen3-4B"]
 fn w4_reclaim_on_idle_memory_pressure() -> Result<()> {
+    run_idle_weight_reclaim(false)
+}
+
+// EXP13-B: the external workload owns pressure generation and teardown.
+#[test]
+#[ignore = "Requires exclusive RK3588 and a pressure controller"]
+fn w4_reclaim_under_external_pressure() -> Result<()> {
+    run_idle_weight_reclaim(true)
+}
+
+fn run_idle_weight_reclaim(external: bool) -> Result<()> {
     use sha2::{Digest, Sha256};
     use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
     use std::process::{Command, Stdio};
@@ -510,6 +521,89 @@ fn w4_reclaim_on_idle_memory_pressure() -> Result<()> {
         Ok(raw.lines().find(|l| l.starts_with("some ")).context("PSI some")?
             .split_whitespace().find_map(|v| v.strip_prefix("total="))
             .context("PSI total")?.parse()?)
+    }
+
+    if external {
+        let dir = std::path::PathBuf::from(std::env::var("RKNPU_PRESSURE_DIR")?);
+        let mode = std::env::var("RKNPU_RECLAIM_POLICY")?;
+        ensure!(matches!(mode.as_str(), "baseline" | "adaptive"), "invalid policy");
+        let low = std::env::var("RKNPU_LOW_MIB")?.parse::<i64>()?;
+        let high = std::env::var("RKNPU_HIGH_MIB")?.parse::<i64>()?;
+        ensure!(low >= 1664 && high > low && high <= 4096, "invalid watermarks");
+        let (low, high) = (low * 1024, high * 1024);
+        let done = dir.join("pressure.done");
+        let abort = dir.join("pressure.abort");
+        ensure!(!done.try_exists()? && !abort.try_exists()?, "stale control files");
+        let mut removed = Vec::with_capacity(candidates.len());
+        let mut below = 0;
+        let mut free_ms = 0.0;
+        let (_, base) = memory("baseline")?;
+        ensure!(base > high + 1024*1024, "insufficient headroom");
+        let mut minimum = base;
+        let start = Instant::now();
+        let p0 = psi()?;
+        eprintln!("EXP13B ready policy={mode} low_KiB={low} high_KiB={high} available_KiB={base}");
+        std::fs::File::create_new(dir.join("model.ready"))?;
+        loop {
+            ensure!(!abort.try_exists()?, "pressure aborted");
+            if done.try_exists()? { break; }
+            ensure!(start.elapsed() < Duration::from_secs(600), "pressure timeout");
+            std::thread::sleep(Duration::from_millis(100));
+            let raw = std::fs::read_to_string("/proc/meminfo")?;
+            let avail = raw.lines().find_map(|l| l.strip_prefix("MemAvailable:"))
+                .and_then(|v| v.split_whitespace().next()).context("missing MemAvailable")?
+                .parse::<i64>()?;
+            minimum = minimum.min(avail);
+            below = if avail < low { below + 1 } else { 0 };
+            if below < 3 || removed.len() == candidates.len() { continue; }
+            below = 0;
+            let count = (((high - avail + TILE_KIB - 1) / TILE_KIB) as usize)
+                .min(candidates.len() - removed.len());
+            if done.try_exists()? || abort.try_exists()? { continue; }
+            let t = Instant::now();
+            if mode == "adaptive" {
+                for &(i, ref b, _, _) in candidates.iter().skip(removed.len()).take(count) {
+                    let old = b.domain_live_bytes();
+                    let slot = m.weights.layers.lock(i).down.evict_packed_weights()?;
+                    let now = b.domain_live_bytes();
+                    ensure!(old.checked_sub(now) == Some(BYTES as u64), "release mismatch layer {i}");
+                    removed.push((i, b, slot, old, now));
+                }
+                free_ms += t.elapsed().as_secs_f64() * 1000.0;
+            }
+            eprintln!("EXP13B trigger elapsed_ms={} available_KiB={avail} requested={count} evicted={}",
+                start.elapsed().as_millis(), removed.len());
+        }
+        let count = removed.len();
+        let stall = psi()?.saturating_sub(p0);
+        eprintln!("EXP13B policy={mode} min_available_KiB={minimum} psi_some_us={stall} matrices={count} released_MiB={:.3} free_ms={free_ms:.3}",
+            (count * BYTES) as f64 / MIB);
+        let (_, available) = memory("after_pressure")?;
+        ensure!(available > 1536 * 1024 + count as i64 * TILE_KIB, "insufficient restore headroom");
+        let resume = Instant::now();
+        if count > 0 {
+            file.seek(SeekFrom::Start(((candidates.len() - count) * BYTES) as u64))?;
+            for (i, b, slot, old, now) in removed.into_iter().rev() {
+                ensure!(b.domain_live_bytes() == now, "counter drift before {i}");
+                file.read_exact(&mut buf)?;
+                ensure!(Sha256::digest(&buf) == hashes[&i], "bad snapshot layer {i}");
+                m.weights.layers.lock(i).down.restore_packed_weights(slot, &buf)?;
+                ensure!(b.domain_live_bytes() == old, "counter drift after {i}");
+            }
+        }
+        let restore_ms = resume.elapsed().as_secs_f64() * 1000.0;
+        m.reset()?;
+        m.prepare(16)?;
+        let input: Vec<u32> = (1000..1016).collect();
+        let first = m.forward(&input)?;
+        let resume_to_logits_ms = resume.elapsed().as_secs_f64() * 1000.0;
+        ensure!(reference.len() == 5, "missing reference");
+        equal(&reference[0], first, "first logits")?;
+        for (row, id) in [700, 701, 702, 703].into_iter().enumerate() {
+            equal(&reference[row + 1], m.forward(&[id])?, "decode logits")?;
+        }
+        eprintln!("EXP13B PASS policy={mode} restore_ms={restore_ms:.3} resume_to_logits_ms={resume_to_logits_ms:.3} logits=PASS");
+        return Ok(());
     }
 
     // The independent process signals allocation completion, never a reclaim size.
