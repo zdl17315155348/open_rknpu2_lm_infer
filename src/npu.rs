@@ -2255,17 +2255,17 @@ mod tests {
 // Keep logical weight counters intact. Observe physical allocations via domain_live_bytes.
 #[cfg(test)]
 impl Linear {
-    pub(crate) fn exp08_info(&self) -> Option<(Backend,usize,usize)> {
+    pub(crate) fn w4_weight_info(&self) -> Option<(Backend,usize,usize)> {
         self.w4.as_ref().map(|_| (self.owner.clone(), self.key.2, self.key.1))
     }
 
-    pub(crate) fn exp08_remove(&mut self) -> Result<()> {
+    pub(crate) fn release_w4_weights(&mut self) -> Result<()> {
         ensure!(self.key.0 == 4 && self.w8.is_none(), "expected W4");
         drop(self.w4.take().context("missing W4")?);
         Ok(())
     }
 
-    pub(crate) fn exp08_restore(&mut self, m: QuantMatrix) -> Result<()> {
+    pub(crate) fn rebuild_w4_weights(&mut self, m: QuantMatrix) -> Result<()> {
         m.validate()?;
         ensure!(self.w4.is_none() && self.w8.is_none(), "already resident");
         ensure!((m.bits,m.k,m.n)==(4,self.key.1,self.key.2), "wrong geometry");
@@ -2274,9 +2274,9 @@ impl Linear {
         // Use the same constructor as Backend::load without duplicating counters.
         let h = Handle::new(unsafe {
             rk_npu_w4a8_weights_create(b.domain.raw, &cfg, m.codes.as_ptr(), m.scales.as_ptr())
-        }, rk_npu_w4a8_weights_free, "EXP08 W4")?;
+        }, rk_npu_w4a8_weights_free, "rebuild W4 weights")?;
         let mut info = rk_npu_w4a8_weight_info::default();
-        check(unsafe { rk_npu_w4a8_weights_query(h.raw, &mut info) }, "EXP08 query")?;
+        check(unsafe { rk_npu_w4a8_weights_query(h.raw, &mut info) }, "query rebuilt W4 weights")?;
         ensure!(info.bound_relaxed==0 && info.multiplier==1.0 &&
                 info.config.k_tile as usize == self.key.3, "changed W4 layout");
         self.w4 = Some(h);
@@ -2286,15 +2286,15 @@ impl Linear {
 
 #[cfg(test)]
 unsafe extern "C" {
-    fn exp12_snapshot(w: *mut rk_npu_w4a8_weights, dst: *mut u8, size: u64) -> i32;
-    fn exp12_detach(w: *mut rk_npu_w4a8_weights) -> i32;
-    fn exp12_reload(w: *mut rk_npu_w4a8_weights, domain: *mut rk_npu_iommu_domain,
+    fn rk_npu_w4a8_weights_snapshot(w: *mut rk_npu_w4a8_weights, dst: *mut u8, size: u64) -> i32;
+    fn rk_npu_w4a8_weights_detach(w: *mut rk_npu_w4a8_weights) -> i32;
+    fn rk_npu_w4a8_weights_reload(w: *mut rk_npu_w4a8_weights, domain: *mut rk_npu_iommu_domain,
                     src: *const u8, size: u64) -> i32;
 }
 
 // The detached handle is inaccessible to forward(). Errors abort the board test.
 #[cfg(test)]
-pub(crate) struct Exp12Slot {
+pub(crate) struct EvictedW4Weights {
     handle: Handle<rk_npu_w4a8_weights>,
     owner: Backend,
     key: Key,
@@ -2303,26 +2303,26 @@ pub(crate) struct Exp12Slot {
 
 #[cfg(test)]
 impl Linear {
-    pub(crate) fn exp12_copy(&mut self, buf: &mut [u8]) -> Result<()> {
+    pub(crate) fn copy_packed_weights(&mut self, buf: &mut [u8]) -> Result<()> {
         let _guard = self.owner.0.lock().unwrap();
         let w = self.w4.as_ref().context("missing W4")?;
-        check(unsafe { exp12_snapshot(w.raw, buf.as_mut_ptr(), buf.len() as u64) }, "snapshot")
+        check(unsafe { rk_npu_w4a8_weights_snapshot(w.raw, buf.as_mut_ptr(), buf.len() as u64) }, "snapshot")
     }
 
-    pub(crate) fn exp12_evict(&mut self) -> Result<Exp12Slot> {
+    pub(crate) fn evict_packed_weights(&mut self) -> Result<EvictedW4Weights> {
         let location = self as *const Self as usize;
         let _guard = self.owner.0.lock().unwrap();
         let handle = self.w4.take().context("missing W4")?;
-        check(unsafe { exp12_detach(handle.raw) }, "detach")?;
-        Ok(Exp12Slot { handle, owner: self.owner.clone(), key: self.key, location })
+        check(unsafe { rk_npu_w4a8_weights_detach(handle.raw) }, "detach")?;
+        Ok(EvictedW4Weights { handle, owner: self.owner.clone(), key: self.key, location })
     }
 
-    pub(crate) fn exp12_attach(&mut self, slot: Exp12Slot, data: &[u8]) -> Result<()> {
+    pub(crate) fn restore_packed_weights(&mut self, slot: EvictedW4Weights, data: &[u8]) -> Result<()> {
         ensure!(self.w4.is_none() && self.w8.is_none() && self.key == slot.key &&
                 slot.location == self as *const Self as usize &&
                 std::sync::Arc::ptr_eq(&self.owner.0, &slot.owner.0), "wrong destination");
         let b = self.owner.0.lock().unwrap();
-        check(unsafe { exp12_reload(slot.handle.raw, b.domain.raw, data.as_ptr(),
+        check(unsafe { rk_npu_w4a8_weights_reload(slot.handle.raw, b.domain.raw, data.as_ptr(),
                                     data.len() as u64) }, "reload")?;
         self.w4 = Some(slot.handle);
         Ok(())

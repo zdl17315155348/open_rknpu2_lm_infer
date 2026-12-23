@@ -119,9 +119,10 @@ fn paired_prefill_matches_serial_logits_and_cache() -> Result<()> {
     Ok(())
 }
 
+// EXP08: Single W4 matrix.
 #[test]
-#[ignore = "EXP08 requires exclusive RK3588 and mixed Qwen3-4B"]
-fn exp08_single_down() -> Result<()> {
+#[ignore = "Requires exclusive RK3588 and mixed Qwen3-4B"]
+fn w4_reclaim_single() -> Result<()> {
     fn snapshot(tag: &str, backend: &Backend) -> Result<u64> {
         let mem = std::fs::read_to_string("/proc/meminfo")?;
         let field = |k: &str| mem.lines().find_map(|s| s.strip_prefix(k))
@@ -148,7 +149,7 @@ fn exp08_single_down() -> Result<()> {
     crate::npu::configure_cpu(&mut options)?;
     let mut m = Dense::load(options)?;
     let (i,(backend,n,k)) = m.weights.layers.iter().enumerate()
-        .find_map(|(i,l)| l.down.exp08_info().map(|x| (i,x)))
+        .find_map(|(i,l)| l.down.w4_weight_info().map(|x| (i,x)))
         .context("no W4 down projection")?;
     let name = format!("model.layers.{i}.mlp.down_proj");
     eprintln!("EXP08 pid={} name={name} domain={} n={n} k={k}", std::process::id(),backend.domain_id());
@@ -158,7 +159,7 @@ fn exp08_single_down() -> Result<()> {
     eprintln!("EXP08 control PASS");
     let before = snapshot("before",&backend)?;
     let t = Instant::now();
-    m.weights.layers.lock(i).down.exp08_remove()?;
+    m.weights.layers.lock(i).down.release_w4_weights()?;
     let free_ms = t.elapsed().as_secs_f64()*1000.;
     let removed = snapshot("removed",&backend)?;
     std::thread::sleep(std::time::Duration::from_secs(10));
@@ -166,7 +167,7 @@ fn exp08_single_down() -> Result<()> {
     let t = Instant::now();
     let matrix = m.loader.load(&name,n,k)?;
     let load_ms = t.elapsed().as_secs_f64()*1000.;
-    m.weights.layers.lock(i).down.exp08_restore(matrix)?;
+    m.weights.layers.lock(i).down.rebuild_w4_weights(matrix)?;
     let restore_ms = t.elapsed().as_secs_f64()*1000.;
     let restored = snapshot("restored",&backend)?;
     eprintln!("EXP08 released_MiB={:.4} free_ms={free_ms:.3} read_unpack_ms={load_ms:.3} restore_total_ms={restore_ms:.3}",
@@ -179,9 +180,10 @@ fn exp08_single_down() -> Result<()> {
     Ok(())
 }
 
+// EXP09: Batch release and rebuild.
 #[test]
-#[ignore = "EXP09 requires exclusive RK3588 and mixed Qwen3-4B"]
-fn exp09_batch_down() -> Result<()> {
+#[ignore = "Requires exclusive RK3588 and mixed Qwen3-4B"]
+fn w4_reclaim_batch() -> Result<()> {
     const MIB: u64 = 1024 * 1024;
     fn probe(m: &mut Dense) -> Result<Vec<Vec<f32>>> {
         m.reset()?;
@@ -206,8 +208,8 @@ fn exp09_batch_down() -> Result<()> {
         Ok((u, a))
     }
 
-    let target: u64 = std::env::var("EXP09_MIB").unwrap_or_else(|_| "64".into()).parse()?;
-    ensure!(matches!(target, 64 | 128 | 256 | 384), "invalid EXP09_MIB");
+    let target: u64 = std::env::var("RKNPU_BATCH_RECLAIM_MIB").unwrap_or_else(|_| "64".into()).parse()?;
+    ensure!(matches!(target, 64 | 128 | 256 | 384), "invalid RKNPU_BATCH_RECLAIM_MIB");
     let _lock = BoardLock::acquire()?;
     let cli = crate::cli::Cli::try_parse_from([
         "infer", "--ctx-size", "1024", "--npu-mask", "7", "run",
@@ -218,13 +220,13 @@ fn exp09_batch_down() -> Result<()> {
     let reference = probe(&mut m)?;
     let control = probe(&mut m)?;
     for (x, y) in reference.iter().zip(&control) {
-        equal(x, y, "EXP09 unmodified control")?;
+        equal(x, y, "unmodified control")?;
     }
     drop(control);
 
     // Drop all layer guards before locking a layer for removal.
     let candidates: Vec<_> = m.weights.layers.iter().enumerate()
-        .filter_map(|(i, l)| l.down.exp08_info().map(|(b, n, k)| (i, b, n, k)))
+        .filter_map(|(i, l)| l.down.w4_weight_info().map(|(b, n, k)| (i, b, n, k)))
         .collect();
     eprintln!("EXP09 control PASS target_MiB={target} candidates={}", candidates.len());
     ensure!(!candidates.is_empty(), "no W4 down projections");
@@ -234,7 +236,7 @@ fn exp09_batch_down() -> Result<()> {
     let start = Instant::now();
     for (i, b, n, k) in candidates {
         let old = b.domain_live_bytes();
-        m.weights.layers.lock(i).down.exp08_remove()?;
+        m.weights.layers.lock(i).down.release_w4_weights()?;
         let now = b.domain_live_bytes();
         ensure!(old > now, "layer {i}: live bytes did not fall");
         freed += old - now;
@@ -265,7 +267,7 @@ fn exp09_batch_down() -> Result<()> {
         let t = Instant::now();
         let matrix = m.loader.load(&name, n, k).with_context(|| format!("read {name}"))?;
         read_ms += t.elapsed().as_secs_f64() * 1000.0;
-        m.weights.layers.lock(i).down.exp08_restore(matrix)
+        m.weights.layers.lock(i).down.rebuild_w4_weights(matrix)
             .with_context(|| format!("restore {name}"))?;
         ensure!(b.domain_live_bytes() == old, "layer {i}: accounting drift after reload");
     }
@@ -275,7 +277,7 @@ fn exp09_batch_down() -> Result<()> {
     let actual = probe(&mut m)?;
     ensure!(reference.len() == 5 && actual.len() == 5, "missing probe rows");
     for (x, y) in reference.iter().zip(&actual) {
-        equal(x, y, "EXP09 after restore")?;
+        equal(x, y, "after restore")?;
     }
     eprintln!("EXP09 logits PASS (5 rows, bit-exact)");
     ensure!(freed >= target * MIB, "W4 down projections exhausted below target");
@@ -283,9 +285,10 @@ fn exp09_batch_down() -> Result<()> {
     Ok(())
 }
 
+// EXP12: Packed weight cache.
 #[test]
-#[ignore = "EXP12 requires exclusive RK3588 and mixed Qwen3-4B"]
-fn exp12_packed_down() -> Result<()> {
+#[ignore = "Requires exclusive RK3588 and mixed Qwen3-4B"]
+fn w4_reclaim_packed_cache() -> Result<()> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Seek, Write};
     use std::os::fd::AsRawFd;
@@ -313,8 +316,8 @@ fn exp12_packed_down() -> Result<()> {
         Ok((u, a))
     }
 
-    let target: u64 = std::env::var("EXP12_MIB").unwrap_or_else(|_| "64".into()).parse()?;
-    ensure!(matches!(target, 64 | 128 | 256 | 384), "invalid EXP12_MIB");
+    let target: u64 = std::env::var("RKNPU_PACKED_RECLAIM_MIB").unwrap_or_else(|_| "64".into()).parse()?;
+    ensure!(matches!(target, 64 | 128 | 256 | 384), "invalid RKNPU_PACKED_RECLAIM_MIB");
     let _lock = BoardLock::acquire()?;
     let cli = crate::cli::Cli::try_parse_from([
         "infer", "--ctx-size", "1024", "--npu-mask", "7", "run",
@@ -325,29 +328,29 @@ fn exp12_packed_down() -> Result<()> {
     let reference = probe(&mut m)?;
     let control = probe(&mut m)?;
     for (x, y) in reference.iter().zip(&control) {
-        equal(x, y, "EXP12 unmodified control")?;
+        equal(x, y, "unmodified control")?;
     }
     drop(control);
 
     // Drop all layer guards before locking a layer for removal.
     let candidates: Vec<_> = m.weights.layers.iter().enumerate()
-        .filter_map(|(i, l)| l.down.exp08_info().map(|(b, n, k)| (i, b, n, k)))
+        .filter_map(|(i, l)| l.down.w4_weight_info().map(|(b, n, k)| (i, b, n, k)))
         .collect();
     eprintln!("EXP12 control PASS target_MiB={target} candidates={}", candidates.len());
     ensure!(!candidates.is_empty(), "no W4 down projections");
-    let mode = std::env::var("EXP12_MODE")?;
+    let mode = std::env::var("RKNPU_WEIGHT_CACHE_MODE")?;
     ensure!(matches!(mode.as_str(), "hot" | "cold"), "expected hot or cold");
     const BYTES: usize = 9728 * 2560 / 2;
     let count = (target * MIB).div_ceil(BYTES as u64) as usize;
     ensure!(candidates.len() >= count, "insufficient W4 layers");
-    let mut file = tempfile::tempfile_in(std::env::var("EXP12_CACHE")?)?;
+    let mut file = tempfile::tempfile_in(std::env::var("RKNPU_WEIGHT_CACHE_DIR")?)?;
     let mut buf = vec![0u8; BYTES];
     let mut hashes = std::collections::BTreeMap::new();
     // Write in restore order, outside the timed release path.
     let start = Instant::now();
     for (i, _, n, k) in candidates.iter().take(count).rev() {
         ensure!((*n, *k) == (2560, 9728), "unexpected shape");
-        m.weights.layers.lock(*i).down.exp12_copy(&mut buf)?;
+        m.weights.layers.lock(*i).down.copy_packed_weights(&mut buf)?;
         hashes.insert(*i, Sha256::digest(&buf));
         file.write_all(&buf)?;
     }
@@ -357,9 +360,9 @@ fn exp12_packed_down() -> Result<()> {
     let export_ms = start.elapsed().as_secs_f64()*1000.0;
     eprintln!("EXP12 mode={mode} matrices={count} bytes={total} export_sync_ms={:.3}",
               export_ms);
-    let rounds: usize = std::env::var("EXP12_ROUNDS")
+    let rounds: usize = std::env::var("RKNPU_RECLAIM_ROUNDS")
         .unwrap_or_else(|_| "1".into()).parse()?;
-    ensure!((1..=100).contains(&rounds), "invalid EXP12_ROUNDS");
+    ensure!((1..=100).contains(&rounds), "invalid RKNPU_RECLAIM_ROUNDS");
     let mut times = Vec::with_capacity(rounds);
     let mut free_sum = 0.0;
     let mut restore_sum = 0.0;
@@ -373,7 +376,7 @@ fn exp12_packed_down() -> Result<()> {
         let start = Instant::now();
         for &(i, ref b, _, _) in candidates.iter().take(count) {
             let old = b.domain_live_bytes();
-            let slot = m.weights.layers.lock(i).down.exp12_evict()?;
+            let slot = m.weights.layers.lock(i).down.evict_packed_weights()?;
             let now = b.domain_live_bytes();
             ensure!(old.checked_sub(now) == Some(BYTES as u64), "release mismatch {i}");
             removed.push((i, b, slot, old, now));
@@ -408,7 +411,7 @@ fn exp12_packed_down() -> Result<()> {
             ensure!(Sha256::digest(&buf) == hashes[&i], "bad snapshot layer {i}");
             verify_ms += t.elapsed().as_secs_f64()*1000.0;
             let t = Instant::now();
-            m.weights.layers.lock(i).down.exp12_attach(slot, &buf)?;
+            m.weights.layers.lock(i).down.restore_packed_weights(slot, &buf)?;
             attach_ms += t.elapsed().as_secs_f64()*1000.0;
             ensure!(b.domain_live_bytes() == old, "counter drift after {i}");
         }
@@ -417,7 +420,7 @@ fn exp12_packed_down() -> Result<()> {
         memory("restored")?;
         let actual = probe(&mut m)?;
         ensure!(actual.len() == 5 && reference.len() == 5, "missing rows");
-        for (x,y) in reference.iter().zip(&actual) { equal(x,y,"EXP12 restored")?; }
+        for (x,y) in reference.iter().zip(&actual) { equal(x,y,"restored")?; }
         eprintln!("EXP12 logits PASS (5 rows, bit-exact)");
         ensure!(if mode == "cold" { pct <= 1.0 } else { pct >= 99.0 }, "cache state outside pilot threshold");
         times.push(restore_ms);
@@ -432,5 +435,161 @@ fn exp12_packed_down() -> Result<()> {
     eprintln!("EXP12 summary rounds={rounds} exports=1 median_restore_ms={median:.3} mean_restore_ms={:.3} mean_free_ms={:.3} amortized_export_free_restore_ms={:.3}",
         restore_sum/n, free_sum/n, (export_ms + free_sum + restore_sum)/n);
     eprintln!("EXP12 PASS mode={mode} target_MiB={target}");
+    Ok(())
+}
+
+// EXP13: Adaptive reclamation while idle.
+#[test]
+#[ignore = "Requires exclusive RK3588 and mixed Qwen3-4B"]
+fn w4_reclaim_on_idle_memory_pressure() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    const MIB: f64 = 1048576.0;
+    fn probe(m: &mut Dense) -> Result<Vec<Vec<f32>>> {
+        m.reset()?;
+        m.prepare(16)?;
+        let input: Vec<u32> = (1000..1016).collect();
+        let mut rows = vec![m.forward(&input)?.to_vec()];
+        for id in [700, 701, 702, 703] {
+            rows.push(m.forward(&[id])?.to_vec());
+        }
+        Ok(rows)
+    }
+    fn memory(tag: &str) -> Result<(i64, i64)> {
+        let mem = std::fs::read_to_string("/proc/meminfo")?;
+        let field = |key: &str| -> Result<i64> {
+            Ok(mem.lines().find_map(|s| s.strip_prefix(key))
+                .and_then(|s| s.split_whitespace().next())
+                .with_context(|| format!("missing {key}"))?.parse()?)
+        };
+        let u = field("Unevictable:")?;
+        let a = field("MemAvailable:")?;
+        eprintln!("EXP13 {tag} unevictable_KiB={u} available_KiB={a} shmem_KiB={}", field("Shmem:")?);
+        Ok((u, a))
+    }
+
+    let _lock = BoardLock::acquire()?;
+    let cli = crate::cli::Cli::try_parse_from([
+        "infer", "--ctx-size", "1024", "--npu-mask", "7", "run",
+    ])?;
+    let mut options = cli.model.options()?;
+    crate::npu::configure_cpu(&mut options)?;
+    let mut m = Dense::load(options)?;
+    let reference = probe(&mut m)?;
+    let control = probe(&mut m)?;
+    for (x, y) in reference.iter().zip(&control) {
+        equal(x, y, "unmodified control")?;
+    }
+    drop(control);
+
+    // Drop all layer guards before locking a layer for removal.
+    let candidates: Vec<_> = m.weights.layers.iter().enumerate()
+        .filter_map(|(i, l)| l.down.w4_weight_info().map(|(b, n, k)| (i, b, n, k)))
+        .collect();
+    const BYTES: usize = 9728 * 2560 / 2;
+    const TILE_KIB: i64 = (BYTES / 1024) as i64;
+    ensure!(candidates.len() == 33, "expected 33 W4 down matrices");
+    let mut file = tempfile::tempfile_in(std::env::var("RKNPU_IDLE_RECLAIM_CACHE_DIR")?)?;
+    let mut buf = vec![0u8; BYTES];
+    let mut hashes = std::collections::BTreeMap::new();
+    let start = Instant::now();
+    for (i, _, n, k) in candidates.iter().rev() {
+        ensure!((*n, *k) == (2560, 9728), "unexpected shape");
+        m.weights.layers.lock(*i).down.copy_packed_weights(&mut buf)?;
+        hashes.insert(*i, Sha256::digest(&buf));
+        file.write_all(&buf)?;
+    }
+    file.sync_all()?;
+    ensure!(file.metadata()?.len() == (candidates.len()*BYTES) as u64, "snapshot length");
+    eprintln!("EXP13 ready exports=1 export_ms={:.3}", start.elapsed().as_secs_f64()*1000.0);
+
+    fn psi() -> Result<u64> {
+        let raw = std::fs::read_to_string("/proc/pressure/memory")?;
+        Ok(raw.lines().find(|l| l.starts_with("some ")).context("PSI some")?
+            .split_whitespace().find_map(|v| v.strip_prefix("total="))
+            .context("PSI total")?.parse()?)
+    }
+
+    // The independent process signals allocation completion, never a reclaim size.
+    // Closing the parent pipe also releases its memory on any early return.
+    const HOLD: &str = r#"
+import mmap, sys
+size = int(sys.argv[1]) * 1048576
+assert 0 < size <= 512 * 1048576
+buf = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+for offset in range(0, size, mmap.PAGESIZE):
+    buf[offset] = 127
+print("READY", flush=True)
+sys.stdin.buffer.read(1)
+buf.close()
+"#;
+    let mut previous = 0;
+    for load in [128usize, 384, 512] {
+        buf.fill(0);
+        std::thread::sleep(Duration::from_secs(1));
+        let base = memory("baseline")?.1;
+        ensure!(base > 4096*1024, "insufficient headroom for pilot");
+        let low = base - 256*1024;
+        let high = base - 192*1024;
+        let p0 = psi()?;
+        let mut child = Command::new("python3").args(["-I", "-c", HOLD])
+            .arg(load.to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().context("child output")?).read_line(&mut line)?;
+        ensure!(line.trim() == "READY", "allocation failed");
+        let detection = Instant::now();
+        let mut below = 0;
+        let mut sample = (0, 0);
+        // Monitor a bounded idle interval. No forward is allowed during detach.
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(100));
+            sample = memory("sample")?;
+            below = if sample.1 < low { below+1 } else { 0 };
+            if below == 3 { break; }
+        }
+        let detect_ms = detection.elapsed().as_secs_f64()*1000.0;
+        let deficit = if below == 3 { high - sample.1 } else { 0 };
+        let count = (((deficit + TILE_KIB-1) / TILE_KIB) as usize).min(candidates.len());
+        let mut removed = Vec::with_capacity(count);
+        let t = Instant::now();
+        for &(i, ref b, _, _) in candidates.iter().take(count) {
+            let old = b.domain_live_bytes();
+            let slot = m.weights.layers.lock(i).down.evict_packed_weights()?;
+            let now = b.domain_live_bytes();
+            ensure!(old.checked_sub(now)==Some(BYTES as u64), "release mismatch layer {i}");
+            removed.push((i, b, slot, old, now));
+        }
+        let free_ms = t.elapsed().as_secs_f64()*1000.0;
+        std::thread::sleep(Duration::from_millis(500));
+        let held = memory("held")?;
+        ensure!(child.try_wait()?.is_none(), "pressure child exited early");
+        let stall = psi()?.saturating_sub(p0);
+        eprintln!("EXP13 load_MiB={load} low_KiB={low} high_KiB={high} deficit_MiB={:.3} matrices={count} released_MiB={:.3} unevictable_drop_MiB={:.3} available_gain_MiB={:.3} detect_ms={detect_ms:.3} free_ms={free_ms:.3} psi_some_us={stall}",
+            deficit as f64/1024.0, (count*BYTES) as f64/MIB,
+            (sample.0-held.0) as f64/1024.0, (held.1-sample.1) as f64/1024.0);
+        drop(child.stdin.take());
+        ensure!(child.wait()?.success(), "pressure release failed");
+        // Selected matrices are a prefix. The file stores all layers in reverse.
+        let t = Instant::now();
+        file.seek(SeekFrom::Start(((candidates.len()-count)*BYTES) as u64))?;
+        for (i, b, slot, old, now) in removed.into_iter().rev() {
+            ensure!(b.domain_live_bytes()==now, "counter drift before {i}");
+            file.read_exact(&mut buf)?;
+            ensure!(Sha256::digest(&buf)==hashes[&i], "bad snapshot layer {i}");
+            m.weights.layers.lock(i).down.restore_packed_weights(slot, &buf)?;
+            ensure!(b.domain_live_bytes()==old, "counter drift after {i}");
+        }
+        let restore_ms = t.elapsed().as_secs_f64()*1000.0;
+        let actual = probe(&mut m)?;
+        ensure!(actual.len()==5 && reference.len()==5, "missing rows");
+        for (x,y) in reference.iter().zip(&actual) { equal(x,y,"restored")?; }
+        eprintln!("EXP13 load_MiB={load} restore_ms={restore_ms:.3} logits=PASS");
+        ensure!(if load==128 { count==0 } else { count>previous },
+                "unexpected trigger or non-increasing release; inspect samples");
+        previous=count;
+    }
+    eprintln!("EXP13 PASS");
     Ok(())
 }
