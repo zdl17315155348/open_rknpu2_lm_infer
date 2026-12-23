@@ -376,10 +376,10 @@ fn w4_reclaim_packed_cache() -> Result<()> {
         let start = Instant::now();
         for &(i, ref b, _, _) in candidates.iter().take(count) {
             let old = b.domain_live_bytes();
-            let slot = m.weights.layers.lock(i).down.evict_packed_weights()?;
+            m.weights.layers.lock(i).down.evict_packed_weights()?;
             let now = b.domain_live_bytes();
             ensure!(old.checked_sub(now) == Some(BYTES as u64), "release mismatch {i}");
-            removed.push((i, b, slot, old, now));
+            removed.push((i, b, old, now));
         }
         let free_ms = start.elapsed().as_secs_f64()*1000.0;
         std::thread::sleep(std::time::Duration::from_secs(10));
@@ -402,7 +402,7 @@ fn w4_reclaim_packed_cache() -> Result<()> {
             total as f64/MIB as f64, (before.0-idle.0) as f64/1024.0, (idle.1-before.1) as f64/1024.0);
         let (mut read_ms, mut verify_ms, mut attach_ms) = (0.0, 0.0, 0.0);
         let start = Instant::now();
-        for (i, b, slot, old, now) in removed.into_iter().rev() {
+        for (i, b, old, now) in removed.into_iter().rev() {
             ensure!(b.domain_live_bytes() == now, "counter drift before {i}");
             let t = Instant::now();
             file.read_exact(&mut buf)?;
@@ -411,7 +411,7 @@ fn w4_reclaim_packed_cache() -> Result<()> {
             ensure!(Sha256::digest(&buf) == hashes[&i], "bad snapshot layer {i}");
             verify_ms += t.elapsed().as_secs_f64()*1000.0;
             let t = Instant::now();
-            m.weights.layers.lock(i).down.restore_packed_weights(slot, &buf)?;
+            m.weights.layers.lock(i).down.restore_packed_weights(&buf)?;
             attach_ms += t.elapsed().as_secs_f64()*1000.0;
             ensure!(b.domain_live_bytes() == old, "counter drift after {i}");
         }
@@ -564,10 +564,10 @@ fn run_idle_weight_reclaim(external: bool) -> Result<()> {
             if mode == "adaptive" {
                 for &(i, ref b, _, _) in candidates.iter().skip(removed.len()).take(count) {
                     let old = b.domain_live_bytes();
-                    let slot = m.weights.layers.lock(i).down.evict_packed_weights()?;
+                    m.weights.layers.lock(i).down.evict_packed_weights()?;
                     let now = b.domain_live_bytes();
                     ensure!(old.checked_sub(now) == Some(BYTES as u64), "release mismatch layer {i}");
-                    removed.push((i, b, slot, old, now));
+                    removed.push((i, b, old, now));
                 }
                 free_ms += t.elapsed().as_secs_f64() * 1000.0;
             }
@@ -583,11 +583,11 @@ fn run_idle_weight_reclaim(external: bool) -> Result<()> {
         let resume = Instant::now();
         if count > 0 {
             file.seek(SeekFrom::Start(((candidates.len() - count) * BYTES) as u64))?;
-            for (i, b, slot, old, now) in removed.into_iter().rev() {
+            for (i, b, old, now) in removed.into_iter().rev() {
                 ensure!(b.domain_live_bytes() == now, "counter drift before {i}");
                 file.read_exact(&mut buf)?;
                 ensure!(Sha256::digest(&buf) == hashes[&i], "bad snapshot layer {i}");
-                m.weights.layers.lock(i).down.restore_packed_weights(slot, &buf)?;
+                m.weights.layers.lock(i).down.restore_packed_weights(&buf)?;
                 ensure!(b.domain_live_bytes() == old, "counter drift after {i}");
             }
         }
@@ -650,10 +650,10 @@ buf.close()
         let t = Instant::now();
         for &(i, ref b, _, _) in candidates.iter().take(count) {
             let old = b.domain_live_bytes();
-            let slot = m.weights.layers.lock(i).down.evict_packed_weights()?;
+            m.weights.layers.lock(i).down.evict_packed_weights()?;
             let now = b.domain_live_bytes();
             ensure!(old.checked_sub(now)==Some(BYTES as u64), "release mismatch layer {i}");
-            removed.push((i, b, slot, old, now));
+            removed.push((i, b, old, now));
         }
         let free_ms = t.elapsed().as_secs_f64()*1000.0;
         std::thread::sleep(Duration::from_millis(500));
@@ -668,11 +668,11 @@ buf.close()
         // Selected matrices are a prefix. The file stores all layers in reverse.
         let t = Instant::now();
         file.seek(SeekFrom::Start(((candidates.len()-count)*BYTES) as u64))?;
-        for (i, b, slot, old, now) in removed.into_iter().rev() {
+        for (i, b, old, now) in removed.into_iter().rev() {
             ensure!(b.domain_live_bytes()==now, "counter drift before {i}");
             file.read_exact(&mut buf)?;
             ensure!(Sha256::digest(&buf)==hashes[&i], "bad snapshot layer {i}");
-            m.weights.layers.lock(i).down.restore_packed_weights(slot, &buf)?;
+            m.weights.layers.lock(i).down.restore_packed_weights(&buf)?;
             ensure!(b.domain_live_bytes()==old, "counter drift after {i}");
         }
         let restore_ms = t.elapsed().as_secs_f64()*1000.0;

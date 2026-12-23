@@ -412,6 +412,8 @@ impl Drop for BackendInner {
 #[derive(Clone)]
 pub struct Backend(Arc<Mutex<BackendInner>>);
 pub struct Linear {
+    // Preserve weight metadata while the NPU payload is released.
+    detached_w4: Option<Handle<rk_npu_w4a8_weights>>,
     w4: Option<Handle<rk_npu_w4a8_weights>>,
     w8: Option<Handle<rk_npu_f32i8f32_weights>>,
     key: Key,
@@ -711,6 +713,7 @@ impl Backend {
             })
         });
         Ok(Linear {
+            detached_w4: None,
             w4,
             w8,
             key,
@@ -2267,7 +2270,7 @@ impl Linear {
 
     pub(crate) fn rebuild_w4_weights(&mut self, m: QuantMatrix) -> Result<()> {
         m.validate()?;
-        ensure!(self.w4.is_none() && self.w8.is_none(), "already resident");
+        ensure!(self.w4.is_none() && self.detached_w4.is_none() && self.w8.is_none(), "already resident");
         ensure!((m.bits,m.k,m.n)==(4,self.key.1,self.key.2), "wrong geometry");
         let b = self.owner.0.lock().unwrap();
         let cfg = rk_npu_i4_weight_config { K:m.k as i32, N:m.n as i32, k_tile:0 };
@@ -2284,24 +2287,6 @@ impl Linear {
     }
 }
 
-#[cfg(test)]
-unsafe extern "C" {
-    fn rk_npu_w4a8_weights_snapshot(w: *mut rk_npu_w4a8_weights, dst: *mut u8, size: u64) -> i32;
-    fn rk_npu_w4a8_weights_detach(w: *mut rk_npu_w4a8_weights) -> i32;
-    fn rk_npu_w4a8_weights_reload(w: *mut rk_npu_w4a8_weights, domain: *mut rk_npu_iommu_domain,
-                    src: *const u8, size: u64) -> i32;
-}
-
-// The detached handle is inaccessible to forward(). Errors abort the board test.
-#[cfg(test)]
-pub(crate) struct EvictedW4Weights {
-    handle: Handle<rk_npu_w4a8_weights>,
-    owner: Backend,
-    key: Key,
-    location: usize,
-}
-
-#[cfg(test)]
 impl Linear {
     pub(crate) fn copy_packed_weights(&mut self, buf: &mut [u8]) -> Result<()> {
         let _guard = self.owner.0.lock().unwrap();
@@ -2309,22 +2294,55 @@ impl Linear {
         check(unsafe { rk_npu_w4a8_weights_snapshot(w.raw, buf.as_mut_ptr(), buf.len() as u64) }, "snapshot")
     }
 
-    pub(crate) fn evict_packed_weights(&mut self) -> Result<EvictedW4Weights> {
-        let location = self as *const Self as usize;
+    pub(crate) fn evict_packed_weights(&mut self) -> Result<()> {
+        ensure!(
+            self.detached_w4.is_none() && self.w8.is_none(),
+            "invalid W4 eviction state"
+        );
+
         let _guard = self.owner.0.lock().unwrap();
-        let handle = self.w4.take().context("missing W4")?;
-        check(unsafe { rk_npu_w4a8_weights_detach(handle.raw) }, "detach")?;
-        Ok(EvictedW4Weights { handle, owner: self.owner.clone(), key: self.key, location })
+        let raw = self.w4.as_ref().context("missing W4")?.raw;
+
+        // Prevent inference from accessing a detached allocation.
+        // A failed detach must abort the current model operation.
+        self.detached_w4 = self.w4.take();
+
+        check(
+            unsafe { rk_npu_w4a8_weights_detach(raw) },
+            "detach W4 weights"
+        )
     }
 
-    pub(crate) fn restore_packed_weights(&mut self, slot: EvictedW4Weights, data: &[u8]) -> Result<()> {
-        ensure!(self.w4.is_none() && self.w8.is_none() && self.key == slot.key &&
-                slot.location == self as *const Self as usize &&
-                std::sync::Arc::ptr_eq(&self.owner.0, &slot.owner.0), "wrong destination");
+    pub(crate) fn restore_packed_weights(
+        &mut self,
+        data: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            self.w4.is_none() && self.w8.is_none(),
+            "weights already resident"
+        );
+
         let b = self.owner.0.lock().unwrap();
-        check(unsafe { rk_npu_w4a8_weights_reload(slot.handle.raw, b.domain.raw, data.as_ptr(),
-                                    data.len() as u64) }, "reload")?;
-        self.w4 = Some(slot.handle);
+
+        let handle = self.detached_w4
+            .as_ref()
+            .context("no detached W4 weights")?;
+
+        check(
+            unsafe {
+                rk_npu_w4a8_weights_reload(
+                    handle.raw,
+                    b.domain.raw,
+                    data.as_ptr(),
+                    data.len() as u64,
+                )
+            },
+            "reload W4 weights"
+        )?;
+
+        // Publish the handle only after successful restoration.
+        self.w4 = self.detached_w4.take();
+
         Ok(())
     }
 }
