@@ -35,6 +35,388 @@ struct Job {
     queued: Instant,
 }
 
+
+/// Read and validate system memory watermarks in MiB.
+pub(crate) fn reclaim_watermarks() -> Result<(u64, u64)> {
+    use crate::npu::{
+        RK_NPU_RECLAIM_LOW_MIB,
+        RK_NPU_RECLAIM_HIGH_MIB,
+        RK_NPU_RECLAIM_MIN_LOW_MIB,
+        RK_NPU_RECLAIM_MAX_HIGH_MIB,
+    };
+
+    fn setting(name: &str, default: u64) -> Result<u64> {
+        match std::env::var(name) {
+            Ok(value) => value
+                .parse::<u64>()
+                .with_context(|| format!("invalid {name}")),
+
+            Err(std::env::VarError::NotPresent) => Ok(default),
+
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    let low = setting(
+        "RKNPU_LOW_MIB",
+        u64::from(RK_NPU_RECLAIM_LOW_MIB),
+    )?;
+
+    let high = setting(
+        "RKNPU_HIGH_MIB",
+        u64::from(RK_NPU_RECLAIM_HIGH_MIB),
+    )?;
+
+    ensure!(
+        low >= u64::from(RK_NPU_RECLAIM_MIN_LOW_MIB)
+            && low < high
+            && high <= u64::from(RK_NPU_RECLAIM_MAX_HIGH_MIB),
+        "invalid reclaim watermarks: low={low}, high={high}"
+    );
+
+    Ok((low, high))
+}
+
+/// Return the requested reclaim size after sustained low memory.
+/// All memory arguments and the result use the same unit.
+pub(crate) fn reclaim_target(
+    below: &mut u32,
+    available: u64,
+    low: u64,
+    high: u64,
+) -> Option<u64> {
+    use crate::npu::RK_NPU_RECLAIM_LOW_SAMPLES;
+
+    if available >= low {
+        *below = 0;
+        return None;
+    }
+
+    *below = below.saturating_add(1);
+
+    if *below < RK_NPU_RECLAIM_LOW_SAMPLES {
+        return None;
+    }
+
+    *below = 0;
+
+    Some(high.saturating_sub(available))
+}
+
+
+/// Read global available memory in bytes.
+fn available_memory_bytes() -> Result<u64> {
+    const BYTES_PER_KIB: u64 = 1024;
+
+    let text = std::fs::read_to_string("/proc/meminfo")
+        .context("failed to read /proc/meminfo")?;
+
+    let available = text
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("MemAvailable:")
+        })
+        .and_then(|value| {
+            value.split_whitespace().next()
+        })
+        .context("missing MemAvailable")?
+        .parse::<u64>()
+        .context("invalid MemAvailable")?;
+
+    available
+        .checked_mul(BYTES_PER_KIB)
+        .context("MemAvailable overflow")
+}
+
+/// Register a Linux memory PSI trigger.
+/// The descriptor owns the subscription lifetime.
+#[cfg(target_os = "linux")]
+fn subscribe_memory_pressure()
+    -> Result<tokio::io::unix::AsyncFd<std::fs::File>>
+{
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use tokio::io::Interest;
+    use tokio::io::unix::AsyncFd;
+
+    use crate::npu::{
+        RK_NPU_RECLAIM_PSI_STALL_US,
+        RK_NPU_RECLAIM_PSI_WINDOW_US,
+    };
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open("/proc/pressure/memory")
+        .context("failed to open memory PSI")?;
+
+    let trigger = format!(
+        "some {} {}\0",
+        RK_NPU_RECLAIM_PSI_STALL_US,
+        RK_NPU_RECLAIM_PSI_WINDOW_US,
+    );
+
+    file.write_all(trigger.as_bytes())
+        .context("failed to register memory PSI trigger")?;
+
+    let fd = AsyncFd::with_interest(
+        file,
+        Interest::PRIORITY,
+    )
+    .context("failed to register PSI descriptor")?;
+
+    Ok(fd)
+}
+
+
+/// Memory reclamation state owned by the inference worker.
+struct IdleReclaim {
+    low: u64,
+    high: u64,
+    below: u32,
+    initial_bytes: u64,
+    enabled: bool,
+
+    wait: tokio::runtime::Runtime,
+
+    #[cfg(target_os = "linux")]
+    psi: Option<tokio::io::unix::AsyncFd<std::fs::File>>,
+}
+
+impl IdleReclaim {
+    const MIB: u64 = 1024 * 1024;
+
+    /// Initialize reclamation only when explicitly enabled.
+    fn start(
+        model: &mut dyn LanguageModel,
+    ) -> Result<Option<Self>> {
+        let Some(path) = std::env::var_os(
+            "RKNPU_RECLAIM_DIR"
+        ) else {
+            return Ok(None);
+        };
+
+        let path = std::path::Path::new(&path);
+
+        ensure!(
+            path.is_absolute() && path.is_dir(),
+            "invalid RKNPU_RECLAIM_DIR"
+        );
+
+        let (low, high) = reclaim_watermarks()?;
+
+        let wait = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        available_memory_bytes()?;
+
+        model.prepare_reclaim(path)?;
+
+        let initial_bytes = model.reclaimable_bytes();
+
+        ensure!(
+            initial_bytes > 0,
+            "no reclaimable weight memory"
+        );
+
+        #[cfg(target_os = "linux")]
+        let psi = {
+            let _guard = wait.enter();
+
+            match subscribe_memory_pressure() {
+                Ok(fd) => {
+                    eprintln!("W4 PSI subscription enabled");
+                    Some(fd)
+                }
+
+                Err(error) => {
+                    eprintln!(
+                        "W4 PSI unavailable: {error:#}, using periodic sampling"
+                    );
+                    None
+                }
+            }
+        };
+
+        eprintln!(
+            "W4 reclaim ready bytes={initial_bytes} low_MiB={low} high_MiB={high}"
+        );
+
+        Ok(Some(Self {
+            low: low * Self::MIB,
+            high: high * Self::MIB,
+            below: 0,
+            initial_bytes,
+            enabled: true,
+            wait,
+
+            #[cfg(target_os = "linux")]
+            psi,
+        }))
+    }
+
+    /// Evaluate memory pressure while the model is idle.
+    fn sample(
+        &mut self,
+        model: &mut dyn LanguageModel,
+    ) -> Result<()> {
+        let available = available_memory_bytes()?;
+
+        let Some(target) = reclaim_target(
+            &mut self.below,
+            available,
+            self.low,
+            self.high,
+        ) else {
+            return Ok(());
+        };
+
+        let target = target.min(model.reclaimable_bytes());
+
+        if target == 0 {
+            return Ok(());
+        }
+
+        let start = Instant::now();
+
+        let released = model.reclaim_memory(target)?;
+
+        eprintln!(
+            "W4 reclaim available_bytes={available} requested_bytes={target} released_bytes={released} free_ms={:.3}",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+
+        Ok(())
+    }
+
+    /// Restore missing weights before accepting inference work.
+    fn resume(
+        &self,
+        model: &mut dyn LanguageModel,
+    ) -> Result<()> {
+        let missing = self.initial_bytes
+            .saturating_sub(model.reclaimable_bytes());
+
+        if missing == 0 {
+            return Ok(());
+        }
+
+        let reserve = u64::from(
+            crate::npu::RK_NPU_RECLAIM_RESTORE_RESERVE_MIB
+        ) * Self::MIB;
+
+        let available = available_memory_bytes()?;
+
+        ensure!(
+            available >= missing.saturating_add(reserve),
+            "insufficient memory to restore W4 weights"
+        );
+
+        let start = Instant::now();
+
+        let restored = model.restore_memory()?;
+
+        ensure!(
+            restored == missing,
+            "incomplete W4 weight restoration"
+        );
+
+        eprintln!(
+            "W4 restore bytes={restored} restore_ms={:.3}",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+
+        Ok(())
+    }
+
+    /// Wait for inference requests or memory pressure.
+    fn recv(
+        &mut self,
+        rx: &mut mpsc::Receiver<Job>,
+        model: &mut dyn LanguageModel,
+    ) -> Option<Job> {
+        let period = Duration::from_millis(
+            u64::from(crate::npu::RK_NPU_RECLAIM_SAMPLE_MS)
+        );
+
+        self.below = 0;
+
+        while self.enabled && model.reclaimable_bytes() > 0 {
+            let mut psi_failed = false;
+
+            let result = self.wait.block_on(async {
+                #[cfg(target_os = "linux")]
+                if self.below == 0 {
+                    if let Some(fd) = self.psi.as_ref() {
+                        tokio::select! {
+                            biased;
+
+                            job = rx.recv() => {
+                                return Some(job);
+                            }
+
+                            event = fd.ready(
+                                tokio::io::Interest::PRIORITY
+                            ) => {
+                                match event {
+                                    Ok(mut guard) => {
+                                        guard.clear_ready();
+                                        eprintln!("W4 PSI event received");
+                                    }
+
+                                    Err(error) => {
+                                        eprintln!(
+                                            "W4 PSI wait failed: {error}"
+                                        );
+                                        psi_failed = true;
+                                    }
+                                }
+
+                                return None;
+                            }
+
+                            _ = tokio::time::sleep(period) => {
+                                return None;
+                            }
+                        }
+                    }
+                }
+
+                tokio::time::timeout(
+                    period,
+                    rx.recv()
+                ).await.ok()
+            });
+
+            #[cfg(target_os = "linux")]
+            if psi_failed {
+                self.psi = None;
+            }
+
+            if let Some(job) = result {
+                return job;
+            }
+
+            // Avoid starting reclamation with queued requests.
+            if !rx.is_empty() {
+                continue;
+            }
+
+            if let Err(error) = self.sample(model) {
+                eprintln!(
+                    "W4 idle reclamation disabled: {error:#}"
+                );
+
+                self.enabled = false;
+            }
+        }
+
+        rx.blocking_recv()
+    }
+}
+
 enum JobSender {
     Single {
         sender: mpsc::Sender<Job>,
@@ -149,9 +531,14 @@ impl Engine {
                             stats["strategy_fallbacks"]
                         );
                     }
-                    Ok(model)
+                    let reclaim = IdleReclaim::start(
+                        model.as_mut()
+                    )?;
+
+                    Ok((model, reclaim))
                 })();
-                let mut model = match loaded {
+
+                let (mut model, mut reclaim) = match loaded {
                     Ok(loaded) => loaded,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
@@ -169,7 +556,20 @@ impl Engine {
                     return;
                 }
                 let mut cache = PrefixCache::default();
-                while let Some(job) = receiver.blocking_recv() {
+                loop {
+                    let next = match &mut reclaim {
+                        Some(policy) => policy.recv(
+                            &mut receiver,
+                            model.as_mut(),
+                        ),
+
+                        None => receiver.blocking_recv(),
+                    };
+
+                    let Some(job) = next else {
+                        break;
+                    };
+
                     if worker_shutdown.load(Ordering::Relaxed) || job.cancel.load(Ordering::Relaxed)
                     {
                         continue;
@@ -177,6 +577,38 @@ impl Engine {
                     if let Ok(mut running) = worker_active.lock() {
                         *running = Some(job.cancel.clone());
                     }
+                    // Restore weights before touching KV state.
+                    if let Some(policy) = &reclaim {
+                        if let Err(error) = policy.resume(
+                            model.as_mut()
+                        ) {
+                            progress.phase(Phase::Error);
+
+                            if let Ok(mut running) = worker_active.lock() {
+                                *running = None;
+                            }
+
+                            let _ = send_event(
+                                &job,
+                                GenerationEvent::Error(
+                                    format!("{error:#}")
+                                ),
+                            );
+
+                            continue;
+                        }
+                    }
+
+                    if worker_shutdown.load(Ordering::Relaxed)
+                        || job.cancel.load(Ordering::Relaxed)
+                    {
+                        if let Ok(mut running) = worker_active.lock() {
+                            *running = None;
+                        }
+
+                        continue;
+                    }
+
                     let outcome = run_generation(
                         model.as_mut(),
                         &worker_codec,

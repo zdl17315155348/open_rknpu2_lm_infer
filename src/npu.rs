@@ -24,6 +24,28 @@ mod ffi {
 }
 pub(crate) use ffi::rk_npu_attention_f16_pool_info as KvPoolInfo;
 use ffi::*;
+
+#[cfg(target_os = "linux")]
+pub(crate) use ffi::{
+    RK_NPU_RECLAIM_PSI_STALL_US,
+    RK_NPU_RECLAIM_PSI_WINDOW_US,
+};
+
+pub(crate) use ffi::{
+    RK_NPU_RECLAIM_LOW_MIB,
+    RK_NPU_RECLAIM_HIGH_MIB,
+    RK_NPU_RECLAIM_SAMPLE_MS,
+    RK_NPU_RECLAIM_LOW_SAMPLES,
+    RK_NPU_RECLAIM_MIN_LOW_MIB,
+    RK_NPU_RECLAIM_MAX_HIGH_MIB,
+    RK_NPU_RECLAIM_RESTORE_RESERVE_MIB,
+};
+
+#[cfg(test)]
+pub(crate) use ffi::{
+    RK_NPU_RECLAIM_START_MARGIN_MIB,
+    RK_NPU_RECLAIM_TIMEOUT_S,
+};
 mod attention;
 pub use attention::{Attention, FullAttention};
 pub(crate) use attention::{AttentionPage, PageSealNoMemory};

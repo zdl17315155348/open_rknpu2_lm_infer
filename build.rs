@@ -129,12 +129,14 @@ fn main() {
         println!("cargo:rustc-link-lib={library}");
     }
     let include = root.join("include");
+    println!("cargo:rerun-if-changed=native/reclaim_policy.h");
     let bindings = bindgen::Builder::default()
         .rust_target(
             bindgen::RustTarget::stable(85, 0)
                 .unwrap_or_else(|_| panic!("unsupported Rust binding target")),
         )
         .rust_edition(bindgen::RustEdition::Edition2024)
+        .header("native/reclaim_policy.h")
         .header(include.join("rk_npu_quant_matmul.h").to_string_lossy())
         .header(include.join("rk_npu_w4a8_tune.h").to_string_lossy())
         .header(include.join("rk_npu_attention_f16.h").to_string_lossy())

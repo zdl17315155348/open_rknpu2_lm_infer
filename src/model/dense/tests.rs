@@ -527,10 +527,18 @@ fn run_idle_weight_reclaim(external: bool) -> Result<()> {
         let dir = std::path::PathBuf::from(std::env::var("RKNPU_PRESSURE_DIR")?);
         let mode = std::env::var("RKNPU_RECLAIM_POLICY")?;
         ensure!(matches!(mode.as_str(), "baseline" | "adaptive"), "invalid policy");
-        let low = std::env::var("RKNPU_LOW_MIB")?.parse::<i64>()?;
-        let high = std::env::var("RKNPU_HIGH_MIB")?.parse::<i64>()?;
-        ensure!(low >= 1664 && high > low && high <= 4096, "invalid watermarks");
-        let (low, high) = (low * 1024, high * 1024);
+        use crate::npu::{
+            RK_NPU_RECLAIM_START_MARGIN_MIB,
+            RK_NPU_RECLAIM_RESTORE_RESERVE_MIB,
+            RK_NPU_RECLAIM_TIMEOUT_S,
+        };
+
+        const KIB_PER_MIB: i64 = 1024;
+
+        let (low, high) = crate::engine::reclaim_watermarks()?;
+
+        let low = i64::try_from(low)? * KIB_PER_MIB;
+        let high = i64::try_from(high)? * KIB_PER_MIB;
         let done = dir.join("pressure.done");
         let abort = dir.join("pressure.abort");
         ensure!(!done.try_exists()? && !abort.try_exists()?, "stale control files");
@@ -538,7 +546,7 @@ fn run_idle_weight_reclaim(external: bool) -> Result<()> {
         let mut below = 0;
         let mut free_ms = 0.0;
         let (_, base) = memory("baseline")?;
-        ensure!(base > high + 1024*1024, "insufficient headroom");
+        ensure!(base > high + i64::from(RK_NPU_RECLAIM_START_MARGIN_MIB) * KIB_PER_MIB, "insufficient headroom");
         let mut minimum = base;
         let start = Instant::now();
         let p0 = psi()?;
@@ -547,18 +555,29 @@ fn run_idle_weight_reclaim(external: bool) -> Result<()> {
         loop {
             ensure!(!abort.try_exists()?, "pressure aborted");
             if done.try_exists()? { break; }
-            ensure!(start.elapsed() < Duration::from_secs(600), "pressure timeout");
-            std::thread::sleep(Duration::from_millis(100));
+            ensure!(start.elapsed() < Duration::from_secs(u64::from(RK_NPU_RECLAIM_TIMEOUT_S)), "pressure timeout");
+            std::thread::sleep(Duration::from_millis(u64::from(crate::npu::RK_NPU_RECLAIM_SAMPLE_MS)));
             let raw = std::fs::read_to_string("/proc/meminfo")?;
             let avail = raw.lines().find_map(|l| l.strip_prefix("MemAvailable:"))
                 .and_then(|v| v.split_whitespace().next()).context("missing MemAvailable")?
                 .parse::<i64>()?;
             minimum = minimum.min(avail);
-            below = if avail < low { below + 1 } else { 0 };
-            if below < 3 || removed.len() == candidates.len() { continue; }
-            below = 0;
-            let count = (((high - avail + TILE_KIB - 1) / TILE_KIB) as usize)
-                .min(candidates.len() - removed.len());
+            let Some(target) = crate::engine::reclaim_target(
+                &mut below,
+                u64::try_from(avail)?,
+                u64::try_from(low)?,
+                u64::try_from(high)?,
+            ) else {
+                continue;
+            };
+
+            if removed.len() == candidates.len() {
+                continue;
+            }
+
+            let count = usize::try_from(
+                target.div_ceil(u64::try_from(TILE_KIB)?)
+            )?.min(candidates.len() - removed.len());
             if done.try_exists()? || abort.try_exists()? { continue; }
             let t = Instant::now();
             if mode == "adaptive" {
@@ -579,7 +598,7 @@ fn run_idle_weight_reclaim(external: bool) -> Result<()> {
         eprintln!("EXP13B policy={mode} min_available_KiB={minimum} psi_some_us={stall} matrices={count} released_MiB={:.3} free_ms={free_ms:.3}",
             (count * BYTES) as f64 / MIB);
         let (_, available) = memory("after_pressure")?;
-        ensure!(available > 1536 * 1024 + count as i64 * TILE_KIB, "insufficient restore headroom");
+        ensure!(available > i64::from(RK_NPU_RECLAIM_RESTORE_RESERVE_MIB) * KIB_PER_MIB + count as i64 * TILE_KIB, "insufficient restore headroom");
         let resume = Instant::now();
         if count > 0 {
             file.seek(SeekFrom::Start(((candidates.len() - count) * BYTES) as u64))?;
@@ -638,13 +657,13 @@ buf.close()
         let mut sample = (0, 0);
         // Monitor a bounded idle interval. No forward is allowed during detach.
         for _ in 0..10 {
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(u64::from(crate::npu::RK_NPU_RECLAIM_SAMPLE_MS)));
             sample = memory("sample")?;
             below = if sample.1 < low { below+1 } else { 0 };
-            if below == 3 { break; }
+            if below == crate::npu::RK_NPU_RECLAIM_LOW_SAMPLES { break; }
         }
         let detect_ms = detection.elapsed().as_secs_f64()*1000.0;
-        let deficit = if below == 3 { high - sample.1 } else { 0 };
+        let deficit = if below == crate::npu::RK_NPU_RECLAIM_LOW_SAMPLES { high - sample.1 } else { 0 };
         let count = (((deficit + TILE_KIB-1) / TILE_KIB) as usize).min(candidates.len());
         let mut removed = Vec::with_capacity(count);
         let t = Instant::now();

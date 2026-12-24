@@ -682,3 +682,160 @@ fn failed_commit_does_not_publish_the_speculative_batch() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn w4_policy_watermarks() {
+    use crate::npu::{
+        RK_NPU_RECLAIM_LOW_MIB,
+        RK_NPU_RECLAIM_HIGH_MIB,
+        RK_NPU_RECLAIM_LOW_SAMPLES,
+    };
+
+    let low = u64::from(RK_NPU_RECLAIM_LOW_MIB);
+    let high = u64::from(RK_NPU_RECLAIM_HIGH_MIB);
+
+    let mut below = 0u32;
+
+    assert!(high > low);
+
+    // Above the low watermark.
+    assert_eq!(
+        super::reclaim_target(&mut below, high, low, high),
+        None
+    );
+
+    // Exactly at the low watermark.
+    assert_eq!(
+        super::reclaim_target(&mut below, low, low, high),
+        None
+    );
+
+    assert_eq!(below, 0);
+
+    let available = low - 1;
+
+    // Transient memory pressure.
+    for _ in 1..RK_NPU_RECLAIM_LOW_SAMPLES {
+        assert_eq!(
+            super::reclaim_target(
+                &mut below, available, low, high
+            ),
+            None
+        );
+    }
+
+    // Sustained memory pressure.
+    assert_eq!(
+        super::reclaim_target(
+            &mut below, available, low, high
+        ),
+        Some(high - available)
+    );
+
+    assert_eq!(below, 0);
+}
+
+#[test]
+fn w4_policy_pressure_interrupted() {
+    use crate::npu::{
+        RK_NPU_RECLAIM_LOW_MIB,
+        RK_NPU_RECLAIM_HIGH_MIB,
+        RK_NPU_RECLAIM_LOW_SAMPLES,
+    };
+
+    let low = u64::from(RK_NPU_RECLAIM_LOW_MIB);
+    let high = u64::from(RK_NPU_RECLAIM_HIGH_MIB);
+
+    let mut below = 0u32;
+
+    for _ in 1..RK_NPU_RECLAIM_LOW_SAMPLES {
+        assert_eq!(
+            super::reclaim_target(
+                &mut below, low - 1, low, high
+            ),
+            None
+        );
+    }
+
+    // Memory pressure subsides.
+    assert_eq!(
+        super::reclaim_target(&mut below, high, low, high),
+        None
+    );
+
+    assert_eq!(below, 0);
+
+    // A new pressure episode starts from zero.
+    for _ in 1..RK_NPU_RECLAIM_LOW_SAMPLES {
+        assert_eq!(
+            super::reclaim_target(
+                &mut below, low - 1, low, high
+            ),
+            None
+        );
+    }
+}
+
+#[test]
+fn w4_policy_target_bytes() {
+    use crate::npu::{
+        RK_NPU_RECLAIM_LOW_MIB,
+        RK_NPU_RECLAIM_HIGH_MIB,
+        RK_NPU_RECLAIM_LOW_SAMPLES,
+    };
+
+    const MIB: u64 = 1024 * 1024;
+
+    let low = u64::from(RK_NPU_RECLAIM_LOW_MIB) * MIB;
+    let high = u64::from(RK_NPU_RECLAIM_HIGH_MIB) * MIB;
+
+    let available = low - MIB;
+
+    let mut below = 0u32;
+    let mut target = None;
+
+    for _ in 0..RK_NPU_RECLAIM_LOW_SAMPLES {
+        target = super::reclaim_target(
+            &mut below,
+            available,
+            low,
+            high,
+        );
+    }
+
+    assert_eq!(target, Some(high - available));
+    assert_eq!(below, 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn w4_policy_available_memory() {
+    let available = super::available_memory_bytes()
+        .expect("failed to read MemAvailable");
+
+    assert!(available > 0);
+
+    eprintln!(
+        "W4 available memory PASS available_MiB={:.3}",
+        available as f64 / 1048576.0
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "Requires Linux memory PSI trigger registration"]
+fn w4_policy_psi_subscription() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("failed to initialize event loop");
+
+    let _guard = runtime.enter();
+
+    let fd = super::subscribe_memory_pressure()
+        .expect("failed to subscribe to memory PSI");
+
+    drop(fd);
+
+    eprintln!("W4 PSI subscription PASS");
+}
